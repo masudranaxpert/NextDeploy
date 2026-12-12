@@ -135,3 +135,97 @@ func TestSubagentTranscriptsAreNotListed(t *testing.T) {
 		t.Fatalf("want 1 conversation file, got %d", n)
 	}
 }
+
+func TestReadSessionHistoryLinearAndBranched(t *testing.T) {
+	data := t.TempDir()
+	root := t.TempDir()
+	m := NewManager(nil, nil, root)
+	m.SetDataDir(data)
+	dir := filepath.Join(data, "omp", "agent", "sessions", "proj")
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	largePayload := strings.Repeat("Z", 80*1024)
+	lines := []string{
+		`{"type":"title","title":"Branched test"}`,
+		`{"type":"session","id":"sess1","cwd":"` + filepath.ToSlash(root) + `"}`,
+		`{"type":"message","id":"m1","parentId":"sess1","message":{"role":"user","content":"start","timestamp":100}}`,
+		`{"type":"model_change","id":"mc1","parentId":"m1","modelId":"gpt-5"}`,
+		`{"type":"message","id":"m2_orphan","parentId":"mc1","message":{"role":"assistant","content":[{"type":"text","text":"abandoned branch"}],"timestamp":150}}`,
+		`{"type":"message","id":"m2","parentId":"mc1","message":{"role":"assistant","content":[{"type":"text","text":"` + largePayload + `"}],"timestamp":200}}`,
+		`{"type":"compaction","id":"c1","parentId":"m2","summary":"Compacted first turn","timestamp":300}`,
+		`{"type":"custom_message","id":"cm1","parentId":"c1","content":"Notice from extension","display":true,"timestamp":400}`,
+		`{"type":"message","id":"m3","parentId":"cm1","message":{"role":"user","content":"follow up","timestamp":500}}`,
+	}
+	good := filepath.Join(dir, "2026_test.jsonl")
+	if err := os.WriteFile(good, []byte(strings.Join(lines, "\n")+"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	msgs, err := m.ReadSessionHistory(good)
+	if err != nil {
+		t.Fatalf("ReadSessionHistory failed: %v", err)
+	}
+	if len(msgs) != 5 {
+		t.Fatalf("expected 5 messages along active branch, got %d: %+v", len(msgs), msgs)
+	}
+	if msgs[0].Role != "user" || msgs[0].Content != "start" {
+		t.Fatalf("unexpected msg[0]: %+v", msgs[0])
+	}
+	if msgs[1].Role != "assistant" || len(msgs[1].Content) != len(largePayload) {
+		t.Fatalf("expected large payload preserved (%d), got %d", len(largePayload), len(msgs[1].Content))
+	}
+	if strings.Contains(msgs[1].Content, "abandoned branch") {
+		t.Fatalf("orphaned branch leaked into active history")
+	}
+	if msgs[2].Role != "system" || msgs[2].Kind != "compaction" || msgs[2].Content != "Compacted first turn" {
+		t.Fatalf("unexpected compaction entry: %+v", msgs[2])
+	}
+	if msgs[3].Role != "system" || msgs[3].Kind != "note" || msgs[3].Content != "Notice from extension" {
+		t.Fatalf("unexpected custom_message entry: %+v", msgs[3])
+	}
+	if msgs[4].Role != "user" || msgs[4].Content != "follow up" {
+		t.Fatalf("unexpected msg[4]: %+v", msgs[4])
+	}
+
+	if _, err := m.ReadSessionHistory(filepath.Join(dir, "..", "..", "evil.jsonl")); err == nil {
+		t.Fatal("expected path traversal rejection")
+	}
+}
+
+func TestMergeHistoryWithLiveDeduplication(t *testing.T) {
+	pers1 := []HistoryMessage{
+		{ID: "p0", Role: "user", Content: "hi"},
+		{ID: "p1", Role: "assistant", Content: "Old reply"},
+		{ID: "p2", Role: "user", Content: "next question", Attached: []string{"a.txt"}},
+	}
+	live1 := []HistoryMessage{
+		{ID: "l0", Role: "user", Content: "next question"},
+		{ID: "l1", Role: "assistant", Content: "streaming answer"},
+	}
+	merged1 := mergeHistoryWithLive(pers1, live1)
+	if len(merged1) != 4 {
+		t.Fatalf("case1 want 4 msgs, got %d: %+v", len(merged1), merged1)
+	}
+	if merged1[2].Content != "next question" || len(merged1[2].Attached) != 1 {
+		t.Fatalf("case1 lost attached metadata or duplicated user msg: %+v", merged1[2])
+	}
+	if merged1[3].Content != "streaming answer" {
+		t.Fatalf("case1 missing streaming answer: %+v", merged1[3])
+	}
+
+	// Repeated identical prompt must not collide with previous completed turn.
+	pers2 := []HistoryMessage{
+		{ID: "p0", Role: "user", Content: "hi"},
+		{ID: "p1", Role: "assistant", Content: "Old reply"},
+	}
+	live2 := []HistoryMessage{
+		{ID: "l0", Role: "user", Content: "hi"},
+		{ID: "l1", Role: "assistant", Content: ""},
+	}
+	merged2 := mergeHistoryWithLive(pers2, live2)
+	if len(merged2) != 4 {
+		t.Fatalf("case2 repeated prompt want 4 msgs, got %d: %+v", len(merged2), merged2)
+	}
+}

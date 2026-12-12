@@ -445,6 +445,9 @@ func (p *Panel) APIAppDeploy(c *fiber.Ctx) error {
 	}
 	jobID, err := p.StartComposeJob(appID, project, paths, action, fn, gitSyncOut)
 	if err != nil {
+		if strings.HasPrefix(err.Error(), "busy:") {
+			return c.Status(fiber.StatusConflict).JSON(fiber.Map{"error": err.Error(), "status": "busy"})
+		}
 		return c.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"error": fmt.Sprintf("failed to start %s job: %v", action, err)})
 	}
 
@@ -457,8 +460,8 @@ func (p *Panel) APIAppDeploy(c *fiber.Ctx) error {
 		summaryOnly = *req.SummaryOnly
 	}
 	if waitSec > 0 {
-		if waitSec > 300 {
-			waitSec = 300
+		if waitSec > 600 {
+			waitSec = 600
 		}
 		mu.Unlock()
 		unlocked = true
@@ -540,7 +543,24 @@ func (p *Panel) waitForAPIDeployJob(ctx context.Context, jobID, appID, action st
 			}
 			return res
 		}
-		time.Sleep(1500 * time.Millisecond)
+		select {
+		case <-ctx.Done():
+			res := fiber.Map{
+				"job_id":      job.JobID,
+				"app_id":      job.AppID,
+				"action":      job.Action,
+				"ok":          false,
+				"status":      "aborted",
+				"running":     true,
+				"message":     "client disconnected",
+				"output_tail": truncateLines(job.Output, 40),
+			}
+			if gitSyncWarning != "" {
+				res["git_sync_warning"] = gitSyncWarning
+			}
+			return res
+		case <-time.After(1500 * time.Millisecond):
+		}
 	}
 }
 
@@ -687,12 +707,15 @@ func (p *Panel) runComposePowerAction(c *fiber.Ctx, app db.App, appID, action st
 	jobID, err := p.StartComposeJob(appID, project, paths, action, fn, "")
 	mu.Unlock()
 	if err != nil {
+		if strings.HasPrefix(err.Error(), "busy:") {
+			return c.Status(fiber.StatusConflict).JSON(fiber.Map{"error": err.Error(), "status": "busy"})
+		}
 		return c.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"error": fmt.Sprintf("failed to start %s job: %v", action, err)})
 	}
 	if waitSec <= 0 {
 		waitSec = 60
-	} else if waitSec > 300 {
-		waitSec = 300
+	} else if waitSec > 600 {
+		waitSec = 600
 	}
 	res := p.waitForAPIDeployJob(ctx, jobID, appID, action, waitSec, true, "")
 	if okVal, _ := res["ok"].(bool); !okVal {
@@ -741,7 +764,11 @@ func (p *Panel) APIAppLogs(c *fiber.Ctx) error {
 				}
 			}
 			if logRef == "" {
-				logRef = service
+				if p.ContainerBelongsToApp(ctx, appID, service) {
+					logRef = service
+				} else {
+					return c.Status(fiber.StatusNotFound).JSON(fiber.Map{"error": fmt.Sprintf("service or container %q not found in app %s", service, appID)})
+				}
 			}
 		} else if len(composeRows) > 0 {
 			logRef = composeRows[0].Name
@@ -836,18 +863,27 @@ func (p *Panel) APIAppDeployLogs(c *fiber.Ctx) error {
 				if curLen > sinceOffset {
 					chunk = out[sinceOffset:]
 				}
+				dur := time.Since(curJob.CreatedAt)
+				if !curJob.FinishedAt.IsZero() {
+					dur = curJob.FinishedAt.Sub(curJob.CreatedAt)
+				}
 				return c.JSON(fiber.Map{
 					"job_id":       curJob.JobID,
 					"app_id":       curJob.AppID,
 					"action":       curJob.Action,
 					"running":      curJob.Running,
 					"ok":           curJob.OK,
+					"duration_s":   dur.Round(time.Second).Seconds(),
 					"since_offset": sinceOffset,
 					"next_offset":  curLen,
 					"new_output":   chunk,
 				})
 			}
-			time.Sleep(300 * time.Millisecond)
+			select {
+			case <-ctx.Done():
+				return c.Status(fiber.StatusRequestTimeout).JSON(fiber.Map{"error": "request canceled"})
+			case <-time.After(300 * time.Millisecond):
+			}
 		}
 	}
 

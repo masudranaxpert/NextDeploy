@@ -35,7 +35,7 @@ func (s *Store) EnsurePanelID(ctx context.Context) (string, error) {
 
 func (s *Store) GetCaddyConfig(ctx context.Context, key string) string {
 	var v string
-	_ = s.db.QueryRowContext(ctx, `SELECT value FROM caddy_config WHERE key = ?`, key).Scan(&v)
+	_ = s.reader().QueryRowContext(ctx, `SELECT value FROM caddy_config WHERE key = ?`, key).Scan(&v)
 	return v
 }
 
@@ -47,7 +47,7 @@ func (s *Store) SetCaddyConfig(ctx context.Context, key, value string) error {
 }
 
 func (s *Store) GetAllCaddyConfig(ctx context.Context) (map[string]string, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT key, value FROM caddy_config`)
+	rows, err := s.reader().QueryContext(ctx, `SELECT key, value FROM caddy_config`)
 	if err != nil {
 		return nil, err
 	}
@@ -65,7 +65,7 @@ func (s *Store) GetAllCaddyConfig(ctx context.Context) (map[string]string, error
 
 func (s *Store) GetSetting(ctx context.Context, key string) string {
 	var v string
-	_ = s.db.QueryRowContext(ctx, `SELECT value FROM settings WHERE key = ?`, key).Scan(&v)
+	_ = s.reader().QueryRowContext(ctx, `SELECT value FROM settings WHERE key = ?`, key).Scan(&v)
 	return v
 }
 
@@ -77,7 +77,7 @@ func (s *Store) SetSetting(ctx context.Context, key, value string) error {
 }
 
 func (s *Store) GetAllSettings(ctx context.Context) (map[string]string, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT key, value FROM settings`)
+	rows, err := s.reader().QueryContext(ctx, `SELECT key, value FROM settings`)
 	if err != nil {
 		return nil, err
 	}

@@ -104,7 +104,7 @@ func scanProxyApply(row interface{ Scan(...any) error }) (ProxyApply, error) {
 
 // LatestProxyApply returns the most recent proxy apply record, or (nil, nil) if none exist.
 func (s *Store) LatestProxyApply(ctx context.Context) (*ProxyApply, error) {
-	p, err := scanProxyApply(s.db.QueryRowContext(ctx,
+	p, err := scanProxyApply(s.reader().QueryRowContext(ctx,
 		`SELECT id, generation, driver, status, error, applied_at FROM proxy_apply ORDER BY id DESC LIMIT 1`))
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
@@ -120,7 +120,7 @@ func (s *Store) ListProxyApplies(ctx context.Context, limit int) ([]ProxyApply, 
 	if limit <= 0 {
 		limit = 50
 	}
-	rows, err := s.db.QueryContext(ctx,
+	rows, err := s.reader().QueryContext(ctx,
 		`SELECT id, generation, driver, status, error, applied_at FROM proxy_apply ORDER BY id DESC LIMIT ?`,
 		limit)
 	if err != nil {

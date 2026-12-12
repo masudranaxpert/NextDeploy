@@ -1,4 +1,5 @@
-import React, { Suspense, lazy, useMemo, useState } from 'react';
+import React, { Suspense, useMemo, useState } from 'react';
+import { lazyRetry } from '../../../lib/lazyRetry';
 import { ArrowDown, ArrowUp, BookOpen, Pencil, Plus, Route, Search, Trash2, Wand2, X } from 'lucide-react';
 import { toast } from 'sonner';
 import { backendApi } from '../../../lib/backendApi';
@@ -57,15 +58,15 @@ const RULE_PRESETS: RulePresetItem[] = [
 
 const makeRuleId = () => `r-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
 
-const HtaccessImportModal = lazy(() =>
+const HtaccessImportModal = lazyRetry(() =>
   import('./HtaccessImportModal').then((m) => ({ default: m.HtaccessImportModal }))
 );
 
-const RoutingGuideModal = lazy(() =>
+const RoutingGuideModal = lazyRetry(() =>
   import('./RoutingGuideModal').then((m) => ({ default: m.RoutingGuideModal }))
 );
 
-const RuleEditorModal = lazy(() =>
+const RuleEditorModal = lazyRetry(() =>
   import('./RuleEditorModal').then((m) => ({ default: m.RuleEditorModal }))
 );
 

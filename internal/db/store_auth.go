@@ -8,7 +8,7 @@ import (
 
 func (s *Store) UserCount(ctx context.Context) (int, error) {
 	var n int
-	err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM users`).Scan(&n)
+	err := s.reader().QueryRowContext(ctx, `SELECT COUNT(*) FROM users`).Scan(&n)
 	return n, err
 }
 
@@ -26,7 +26,7 @@ func (s *Store) GetUserByUsername(ctx context.Context, username string) (User, e
 	var u User
 	var created string
 	var shieldID sql.NullInt64
-	err := s.db.QueryRowContext(ctx,
+	err := s.reader().QueryRowContext(ctx,
 		`SELECT id,username,password_hash,role,created_at,max_apps,max_memory_mb,max_cpus,max_storage_mb,bandwidth_limit_mbps,status,allow_domain_file_server,default_shield_id FROM users WHERE username=? COLLATE NOCASE`, username).
 		Scan(&u.ID, &u.Username, &u.PasswordHash, &u.Role, &created, &u.MaxApps, &u.MaxMemoryMB, &u.MaxCPUs, &u.MaxStorageMB, &u.BandwidthLimitMbps, &u.Status, &u.AllowDomainFileServer, &shieldID)
 	if err != nil {
@@ -43,7 +43,7 @@ func (s *Store) GetUserByID(ctx context.Context, id int64) (User, error) {
 	var u User
 	var created string
 	var shieldID sql.NullInt64
-	err := s.db.QueryRowContext(ctx,
+	err := s.reader().QueryRowContext(ctx,
 		`SELECT id,username,password_hash,role,created_at,max_apps,max_memory_mb,max_cpus,max_storage_mb,bandwidth_limit_mbps,status,allow_domain_file_server,default_shield_id FROM users WHERE id=?`, id).
 		Scan(&u.ID, &u.Username, &u.PasswordHash, &u.Role, &created, &u.MaxApps, &u.MaxMemoryMB, &u.MaxCPUs, &u.MaxStorageMB, &u.BandwidthLimitMbps, &u.Status, &u.AllowDomainFileServer, &shieldID)
 	if err != nil {
@@ -57,7 +57,7 @@ func (s *Store) GetUserByID(ctx context.Context, id int64) (User, error) {
 }
 
 func (s *Store) ListUsers(ctx context.Context) ([]User, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT id,username,password_hash,role,created_at,max_apps,max_memory_mb,max_cpus,max_storage_mb,bandwidth_limit_mbps,status,allow_domain_file_server,default_shield_id FROM users ORDER BY id ASC`)
+	rows, err := s.reader().QueryContext(ctx, `SELECT id,username,password_hash,role,created_at,max_apps,max_memory_mb,max_cpus,max_storage_mb,bandwidth_limit_mbps,status,allow_domain_file_server,default_shield_id FROM users ORDER BY id ASC`)
 	if err != nil {
 		return nil, err
 	}
@@ -122,7 +122,7 @@ func (s *Store) CreateSession(ctx context.Context, token string, userID int64, e
 
 func (s *Store) GetSession(ctx context.Context, token string) (userID int64, expiresAt time.Time, err error) {
 	var expiresStr string
-	err = s.db.QueryRowContext(ctx,
+	err = s.reader().QueryRowContext(ctx,
 		`SELECT user_id,expires_at FROM sessions WHERE token=?`, token).
 		Scan(&userID, &expiresStr)
 	if err != nil {

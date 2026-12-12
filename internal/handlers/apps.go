@@ -12,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
 	"panel/internal/db"
@@ -475,6 +476,10 @@ func (p *Panel) TransferAppOwnership(c *fiber.Ctx) error {
 // rewrites the merged compose override (mem_limit, cpus, cgroup_parent), and recreates running
 // containers so kernel quotas take effect immediately instead of waiting for the next deploy.
 func (p *Panel) reconcileTransferredComposeLimits(ctx context.Context, app db.App, appID string, newOwner db.User) {
+	v, _ := p.ComposeMu.LoadOrStore(appID, &sync.Mutex{})
+	mu := v.(*sync.Mutex)
+	mu.Lock()
+	defer mu.Unlock()
 	if newOwner.Role != db.RoleAdmin {
 		if l, err := p.DB.GetAppLimits(ctx, appID); err == nil && (l.MemoryMB > 0 || l.CPUs > 0) {
 			capMem, capCPU, _ := limitCaps(ctx, newOwner)

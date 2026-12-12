@@ -13,7 +13,7 @@ import (
 
 // RunShield handles Edge Shield Node management under 'nd shield'.
 func RunShield(cl *client.Client, args []string) error {
-	if len(args) == 0 || args[0] == "-h" || args[0] == "--help" {
+	if len(args) == 0 || HasHelpOption(args) {
 		printShieldHelp()
 		return nil
 	}

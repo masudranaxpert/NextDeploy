@@ -31,8 +31,9 @@ var statefulImages = map[string]bool{
 // "false" opts a service out (for example a read replica or a cache that may run twice).
 const StatefulLabel = "nd.stateful"
 
-// StatefulServices lists the services of a compose file that keep their data in a named volume
-// and must not run in two slots at once. Unparsable input yields nil.
+// StatefulServices lists the services of a compose file that keep their data in persistent
+// storage (named volumes or writable host bind mounts) and must not run in two slots at once.
+// Unparsable input yields nil.
 func StatefulServices(compose []byte) []string {
 	var doc map[string]interface{}
 	if err := yaml.Unmarshal(compose, &doc); err != nil || doc == nil {
@@ -48,25 +49,43 @@ func StatefulServices(compose []byte) []string {
 		if !ok {
 			continue
 		}
-		switch strings.ToLower(serviceLabel(svc, StatefulLabel)) {
-		case "true", "1", "yes":
+		if isStatefulService(svc) {
 			out = append(out, name)
-			continue
-		case "false", "0", "no":
-			continue
 		}
-		if !statefulImage(svc["image"]) || !hasNamedVolume(svc) {
-			continue
-		}
-		out = append(out, name)
 	}
 	sort.Strings(out)
 	return out
 }
 
+func isStatefulService(svc map[string]interface{}) bool {
+	switch strings.ToLower(serviceLabel(svc, StatefulLabel)) {
+	case "true", "1", "yes":
+		return true
+	case "false", "0", "no":
+		return false
+	}
+	return (statefulImage(svc["image"]) && hasPersistentVolume(svc)) || hasStatefulDataMount(svc)
+}
+
+func unwrapEnvDefault(s string) string {
+	for strings.HasPrefix(s, "${") && strings.HasSuffix(s, "}") && len(s) > 3 {
+		inner := s[2 : len(s)-1]
+		if idx := strings.Index(inner, ":-"); idx >= 0 {
+			s = strings.TrimSpace(inner[idx+2:])
+			continue
+		}
+		if idx := strings.Index(inner, "-"); idx >= 0 {
+			s = strings.TrimSpace(inner[idx+1:])
+			continue
+		}
+		break
+	}
+	return s
+}
+
 func statefulImage(raw interface{}) bool {
 	img, _ := raw.(string)
-	img = strings.ToLower(strings.TrimSpace(img))
+	img = strings.ToLower(strings.TrimSpace(unwrapEnvDefault(strings.TrimSpace(img))))
 	if img == "" {
 		return false
 	}
@@ -82,22 +101,95 @@ func statefulImage(raw interface{}) bool {
 	return statefulImages[img]
 }
 
-// hasNamedVolume reports whether the service mounts a named volume (not a bind mount or tmpfs):
-// a database without one keeps its data inside the container, so two copies cannot collide.
-func hasNamedVolume(svc map[string]interface{}) bool {
+var statefulDataPaths = []string{
+	"/var/lib/postgresql",
+	"/var/lib/mysql",
+	"/data/db",
+	"/var/lib/redis",
+	"/var/lib/clickhouse",
+	"/var/lib/rabbitmq",
+	"/usr/share/elasticsearch/data",
+	"/var/lib/opensearch",
+	"/var/lib/minio",
+	"/qdrant/storage",
+	"/var/lib/neo4j/data",
+}
+
+func isReadOnlyMountOpts(opts string) bool {
+	for _, tok := range strings.Split(strings.ToLower(opts), ",") {
+		if strings.TrimSpace(tok) == "ro" {
+			return true
+		}
+	}
+	return false
+}
+
+func parseVolumeEntry(raw interface{}) (src, dst string, persistent, readOnly bool) {
+	switch m := raw.(type) {
+	case string:
+		parts := strings.Split(m, ":")
+		if len(parts) < 2 {
+			return "", "", false, false
+		}
+		if len(parts) >= 3 && !strings.Contains(parts[len(parts)-1], "/") {
+			readOnly = isReadOnlyMountOpts(parts[len(parts)-1])
+			dst = strings.TrimSpace(parts[len(parts)-2])
+			src = strings.TrimSpace(strings.Join(parts[:len(parts)-2], ":"))
+		} else {
+			src = strings.TrimSpace(parts[0])
+			dst = strings.TrimSpace(parts[1])
+		}
+		if src == "" || dst == "" {
+			return "", "", false, readOnly
+		}
+		return src, dst, !readOnly, readOnly
+	case map[string]interface{}:
+		t := strings.ToLower(strings.TrimSpace(stringVal(m["type"])))
+		if t == "tmpfs" || t == "npipe" {
+			return "", "", false, false
+		}
+		src = strings.TrimSpace(stringVal(m["source"]))
+		dst = strings.TrimSpace(stringVal(m["target"]))
+		if ro, ok := m["read_only"].(bool); ok && ro {
+			readOnly = true
+		}
+		if (t == "" || t == "volume" || t == "bind") && src != "" && !readOnly {
+			return src, dst, true, false
+		}
+		return src, dst, false, readOnly
+	}
+	return "", "", false, false
+}
+
+func stringVal(v interface{}) string {
+	s, _ := v.(string)
+	return s
+}
+
+// hasPersistentVolume reports whether the service mounts a writable named volume or bind mount
+// (ignoring read-only mounts and tmpfs).
+func hasPersistentVolume(svc map[string]interface{}) bool {
 	list, _ := svc["volumes"].([]interface{})
 	for _, v := range list {
-		switch m := v.(type) {
-		case string:
-			src := strings.SplitN(m, ":", 2)[0]
-			if len(strings.SplitN(m, ":", 2)) == 2 && src != "" && !strings.HasPrefix(src, ".") &&
-				!strings.HasPrefix(src, "/") && !strings.HasPrefix(src, "~") && !strings.HasPrefix(src, "$") {
-				return true
-			}
-		case map[string]interface{}:
-			t, _ := m["type"].(string)
-			src, _ := m["source"].(string)
-			if (t == "" || t == "volume") && src != "" {
+		if _, _, persistent, _ := parseVolumeEntry(v); persistent {
+			return true
+		}
+	}
+	return false
+}
+
+// hasStatefulDataMount catches custom build: DB services whose image field is absent but that
+// mount a well-known stateful database directory read-write.
+func hasStatefulDataMount(svc map[string]interface{}) bool {
+	list, _ := svc["volumes"].([]interface{})
+	for _, v := range list {
+		_, dst, persistent, _ := parseVolumeEntry(v)
+		if !persistent || dst == "" {
+			continue
+		}
+		cleanDst := strings.TrimRight(strings.ToLower(strings.TrimSpace(dst)), "/")
+		for _, prefix := range statefulDataPaths {
+			if cleanDst == prefix || strings.HasPrefix(cleanDst, prefix+"/") {
 				return true
 			}
 		}

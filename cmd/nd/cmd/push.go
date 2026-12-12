@@ -37,6 +37,8 @@ func RunPush(cl *client.Client, rawArgs []string) error {
 	jsonOutput := false
 	doDeploy := false
 	rebuild := false
+	noWait := false
+	waitTimeout := 15 * time.Minute
 	var args []string
 	var flagAppID string
 
@@ -44,21 +46,48 @@ func RunPush(cl *client.Client, rawArgs []string) error {
 		a := rawArgs[i]
 		switch {
 		case a == "-h" || a == "--help":
-			fmt.Println("Usage: nd push [app_id] [local_path] [--deploy] [--rebuild] [--prune] [-y] [--json]")
+			fmt.Println("Usage: nd push [app_id] [local_path] [--deploy] [--rebuild] [--timeout <dur>] [--no-wait] [--prune] [-y] [--json]")
 			fmt.Println("\nPush local workspace files or a single file to the server.")
 			fmt.Println("\nFlags:")
-			fmt.Println("  -a, --app <app_id>   Target application ID (optional if linked)")
-			fmt.Println("  -d, --deploy         Trigger auto-deployment after push")
-			fmt.Println("  --rebuild            Pull base images and rebuild (implies --deploy)")
-			fmt.Println("  --prune              Delete server-only files not found locally")
-			fmt.Println("  -y, --yes            Auto-confirm prune without prompt")
-			fmt.Println("  -j, --json           Output result as JSON")
+			fmt.Println("  -a, --app <app_id>         Target application ID (optional if linked)")
+			fmt.Println("  -d, --deploy               Trigger auto-deployment after push")
+			fmt.Println("  --rebuild                  Pull base images and rebuild (implies --deploy)")
+			fmt.Println("  --timeout, --wait <dur>    Max wait time for deploy completion (default: 15m)")
+			fmt.Println("  --no-wait                  Return as soon as deployment starts")
+			fmt.Println("  --prune                    Delete server-only files not found locally")
+			fmt.Println("  -y, --yes                  Auto-confirm prune without prompt")
+			fmt.Println("  -j, --json                 Output result as JSON")
 			return nil
 		case a == "--deploy" || a == "-d":
 			doDeploy = true
 		case a == "--rebuild":
 			rebuild = true
 			doDeploy = true
+		case a == "--no-wait":
+			noWait = true
+			waitTimeout = 0
+		case (a == "--timeout" || a == "--wait") && i+1 < len(rawArgs):
+			i++
+			d, perr := parseTimeoutArg(rawArgs[i])
+			if perr != nil {
+				return perr
+			}
+			waitTimeout = d
+			noWait = d == 0
+		case strings.HasPrefix(a, "--timeout="):
+			d, perr := parseTimeoutArg(strings.TrimPrefix(a, "--timeout="))
+			if perr != nil {
+				return perr
+			}
+			waitTimeout = d
+			noWait = d == 0
+		case strings.HasPrefix(a, "--wait="):
+			d, perr := parseTimeoutArg(strings.TrimPrefix(a, "--wait="))
+			if perr != nil {
+				return perr
+			}
+			waitTimeout = d
+			noWait = d == 0
 		case a == "--prune":
 			prune = true
 		case a == "-y" || a == "--yes":
@@ -72,6 +101,8 @@ func RunPush(cl *client.Client, rawArgs []string) error {
 			flagAppID = strings.TrimPrefix(a, "--app=")
 		case strings.HasPrefix(a, "-a="):
 			flagAppID = strings.TrimPrefix(a, "-a=")
+		case strings.HasPrefix(a, "-"):
+			return fmt.Errorf("unknown flag %q (run 'nd push --help' for usage)", a)
 		default:
 			args = append(args, a)
 		}
@@ -177,7 +208,7 @@ func RunPush(cl *client.Client, rawArgs []string) error {
 
 		jobID := ""
 		if doDeploy {
-			jobID, err = triggerPushDeploy(cl, appID, rebuild, jsonOutput)
+			jobID, err = triggerPushDeploy(cl, appID, rebuild, jsonOutput, waitTimeout)
 			if err != nil {
 				return err
 			}
@@ -194,7 +225,11 @@ func RunPush(cl *client.Client, rawArgs []string) error {
 			return enc.Encode(res)
 		}
 		if doDeploy {
-			fmt.Println("✓ Push and deployment completed successfully.")
+			if noWait && jobID != "" {
+				fmt.Printf("✓ Push completed; deployment started (Job ID: %s). Follow it with: nd logs %s --deploy -f\n", jobID, appID)
+			} else {
+				fmt.Println("✓ Push and deployment completed successfully.")
+			}
 		}
 		return nil
 	}
@@ -364,7 +399,7 @@ func RunPush(cl *client.Client, rawArgs []string) error {
 
 	jobID := ""
 	if doDeploy {
-		jobID, err = triggerPushDeploy(cl, appID, rebuild, jsonOutput)
+		jobID, err = triggerPushDeploy(cl, appID, rebuild, jsonOutput, waitTimeout)
 		if err != nil {
 			return err
 		}
@@ -386,14 +421,18 @@ func RunPush(cl *client.Client, rawArgs []string) error {
 	}
 
 	if doDeploy {
-		fmt.Println("✓ Push and deployment completed successfully.")
+		if noWait && jobID != "" {
+			fmt.Printf("✓ Push completed; deployment started (Job ID: %s). Follow it with: nd logs %s --deploy -f\n", jobID, appID)
+		} else {
+			fmt.Println("✓ Push and deployment completed successfully.")
+		}
 	} else {
 		fmt.Println("✓ Workspace synchronized successfully. (Run with --deploy to auto-deploy)")
 	}
 	return nil
 }
 
-func triggerPushDeploy(cl *client.Client, appID string, rebuild, jsonOutput bool) (string, error) {
+func triggerPushDeploy(cl *client.Client, appID string, rebuild, jsonOutput bool, waitTimeout time.Duration) (string, error) {
 	if !jsonOutput {
 		if rebuild {
 			fmt.Println("→ Rebuilding & deploying...")
@@ -401,13 +440,28 @@ func triggerPushDeploy(cl *client.Client, appID string, rebuild, jsonOutput bool
 			fmt.Println("→ Deploying...")
 		}
 	}
+	initWaitSec := 0
+	httpTimeout := 30 * time.Second
+	if waitTimeout > 0 {
+		initWaitSec = int(waitTimeout.Seconds())
+		if initWaitSec < 1 {
+			initWaitSec = 1
+		}
+		if initWaitSec > 60 {
+			initWaitSec = 60
+		}
+		httpTimeout = time.Duration(initWaitSec)*time.Second + 30*time.Second
+		if httpTimeout < 90*time.Second {
+			httpTimeout = 90 * time.Second
+		}
+	}
 	payload := map[string]interface{}{
-		"wait_seconds": 120,
+		"wait_seconds": initWaitSec,
 	}
 	if rebuild {
 		payload["rebuild"] = true
 	}
-	body, status, err := cl.DoWithTimeout("POST", "/api/v1/apps/"+url.PathEscape(appID)+"/deploy", payload, 3*time.Minute)
+	body, status, err := cl.DoWithTimeout("POST", "/api/v1/apps/"+url.PathEscape(appID)+"/deploy", payload, httpTimeout)
 	if err != nil {
 		return "", fmt.Errorf("deploy failed: %w", err)
 	}
@@ -416,18 +470,48 @@ func triggerPushDeploy(cl *client.Client, appID string, rebuild, jsonOutput bool
 	}
 
 	var depData struct {
-		JobID      string `json:"job_id"`
-		Status     string `json:"status"`
-		OK         *bool  `json:"ok"`
-		Message    string `json:"message"`
-		OutputTail string `json:"output_tail"`
-		Error      string `json:"error"`
+		JobID      string  `json:"job_id"`
+		Status     string  `json:"status"`
+		OK         *bool   `json:"ok"`
+		DurationS  float64 `json:"duration_s"`
+		Message    string  `json:"message"`
+		OutputTail string  `json:"output_tail"`
+		Error      string  `json:"error"`
 	}
 	if err := json.Unmarshal(body, &depData); err != nil {
 		return "", fmt.Errorf("deploy error: unexpected response from server (%w)", err)
 	}
 	if depData.Error != "" {
 		return "", fmt.Errorf("deploy error: %s", depData.Error)
+	}
+	if waitTimeout <= 0 && depData.Status == "started" {
+		return depData.JobID, nil
+	}
+	if (depData.Status == "timeout" || (depData.Status == "started" && depData.JobID != "")) && waitTimeout > 0 {
+		if !jsonOutput && depData.Status == "timeout" {
+			fmt.Printf("→ Build still running, waiting up to %s for Job %s...\n", waitTimeout.Round(time.Second), depData.JobID)
+		}
+		pollRes, pollErr := waitForDeployCompletion(cl, appID, depData.JobID, depData.DurationS, waitTimeout, !jsonOutput)
+		if pollRes.Completed {
+			if pollRes.OK {
+				return depData.JobID, nil
+			}
+			tail := pollRes.Tail
+			if tail == "" {
+				tail = depData.OutputTail
+			}
+			if !jsonOutput && tail != "" {
+				fmt.Println(tail)
+			}
+			return "", fmt.Errorf("deploy failed after %.0fs (job_id=%s)", pollRes.DurationS, depData.JobID)
+		}
+		if !jsonOutput && depData.OutputTail != "" {
+			fmt.Println(depData.OutputTail)
+		}
+		if pollErr != nil {
+			return "", fmt.Errorf("deployment status check failed (job_id=%s): %w", depData.JobID, pollErr)
+		}
+		return "", fmt.Errorf("deployment did not finish within wait window (status=timeout, job_id=%s); check progress with: nd logs --deploy -f", depData.JobID)
 	}
 	if depData.Status == "timeout" {
 		if !jsonOutput && depData.OutputTail != "" {

@@ -74,6 +74,27 @@ func TestHasHelpFlag(t *testing.T) {
 	if hasHelpFlag([]string{"foo", "bar"}) {
 		t.Errorf("expected no help flag")
 	}
+	if HasHelpOption([]string{"myapp", "--", "ls", "--help"}) {
+		t.Errorf("expected HasHelpOption to ignore --help after -- passthrough separator")
+	}
+}
+
+func TestIsOfflineHelp(t *testing.T) {
+	if !IsOfflineHelp("deploy", []string{"--help"}) {
+		t.Errorf("expected deploy --help to be offline help")
+	}
+	if !IsOfflineHelp("deploy", []string{"auto-upload", "-h"}) {
+		t.Errorf("expected deploy auto-upload -h to be offline help")
+	}
+	if !IsOfflineHelp("exec", []string{"--help"}) {
+		t.Errorf("expected exec --help to be offline help")
+	}
+	if IsOfflineHelp("exec", []string{"myapp", "ls", "--help"}) {
+		t.Errorf("expected exec myapp ls --help to NOT intercept remote command help")
+	}
+	if IsOfflineHelp("exec", []string{"myapp", "--", "ls", "--help"}) {
+		t.Errorf("expected exec myapp -- ls --help to NOT intercept remote command help")
+	}
 }
 
 func TestExtractWorkspaceArchive(t *testing.T) {

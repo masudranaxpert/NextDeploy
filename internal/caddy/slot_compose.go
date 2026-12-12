@@ -243,10 +243,14 @@ func GenerateSlotMergedComposeWithEnvAndLabeler(base []byte, projectName, slot, 
 		}
 	}
 
-	// Size-capped container logs unless the app's compose sets its own logging.
+	// Size-capped container logs unless the app's compose sets its own logging, plus a safe
+	// shutdown grace period for stateful services (databases) when none was configured.
 	for svcKey, rawSvc := range services {
 		if svc, ok := toStringMap(rawSvc); ok {
 			runutil.SetDefaultComposeLogging(svc)
+			if isStatefulService(svc) && strings.TrimSpace(stringVal(svc["stop_grace_period"])) == "" {
+				svc["stop_grace_period"] = "60s"
+			}
 			services[svcKey] = svc
 		}
 	}

@@ -33,7 +33,7 @@ func (s *Store) AppNameExistsForUser(ctx context.Context, name string, ownerID i
 	// Names only have to be unique within one account and one kind: a user can have a project
 	// and a PHP site with the same name, and two users can use the same name freely (every app
 	// gets its own random id, and all containers, folders and domains are derived from that id).
-	err := s.db.QueryRowContext(ctx, `SELECT id FROM apps WHERE lower(name) = ? AND owner_id = ?
+	err := s.reader().QueryRowContext(ctx, `SELECT id FROM apps WHERE lower(name) = ? AND owner_id = ?
 AND id NOT IN (SELECT app_id FROM php_sites) LIMIT 1`, name, ownerID).Scan(&found)
 	if errors.Is(err, sql.ErrNoRows) {
 		return false, nil
@@ -51,7 +51,7 @@ func (s *Store) PHPSiteNameExistsForUser(ctx context.Context, name string, owner
 		return false, nil
 	}
 	var found string
-	err := s.db.QueryRowContext(ctx, `SELECT id FROM apps WHERE lower(name) = ? AND owner_id = ?
+	err := s.reader().QueryRowContext(ctx, `SELECT id FROM apps WHERE lower(name) = ? AND owner_id = ?
 AND id IN (SELECT app_id FROM php_sites) LIMIT 1`, name, ownerID).Scan(&found)
 	if errors.Is(err, sql.ErrNoRows) {
 		return false, nil
@@ -68,7 +68,7 @@ func (s *Store) AppNameExists(ctx context.Context, name string) (bool, error) {
 		return false, nil
 	}
 	var found string
-	err := s.db.QueryRowContext(ctx, `SELECT id FROM apps WHERE lower(name) = ? LIMIT 1`, name).Scan(&found)
+	err := s.reader().QueryRowContext(ctx, `SELECT id FROM apps WHERE lower(name) = ? LIMIT 1`, name).Scan(&found)
 	if errors.Is(err, sql.ErrNoRows) {
 		return false, nil
 	}
@@ -93,7 +93,7 @@ func scanApp(scan func(dest ...any) error) (App, error) {
 }
 
 func (s *Store) ListApps(ctx context.Context) ([]App, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT `+appSelectCols+` FROM apps ORDER BY created_at DESC`)
+	rows, err := s.reader().QueryContext(ctx, `SELECT `+appSelectCols+` FROM apps ORDER BY created_at DESC`)
 	if err != nil {
 		return nil, err
 	}
@@ -110,7 +110,7 @@ func (s *Store) ListApps(ctx context.Context) ([]App, error) {
 }
 
 func (s *Store) ListAppsForUser(ctx context.Context, userID int64) ([]App, error) {
-	rows, err := s.db.QueryContext(ctx, `
+	rows, err := s.reader().QueryContext(ctx, `
 		SELECT `+appSelectCols+`
 		FROM apps
 		WHERE owner_id = ? OR id IN (SELECT app_id FROM app_collaborators WHERE user_id = ?)
@@ -131,7 +131,7 @@ func (s *Store) ListAppsForUser(ctx context.Context, userID int64) ([]App, error
 }
 
 func (s *Store) GetApp(ctx context.Context, id string) (App, error) {
-	a, err := scanApp(s.db.QueryRowContext(ctx, `SELECT `+appSelectCols+` FROM apps WHERE id = ? OR name = ? LIMIT 1`, id, id).Scan)
+	a, err := scanApp(s.reader().QueryRowContext(ctx, `SELECT `+appSelectCols+` FROM apps WHERE id = ? OR name = ? LIMIT 1`, id, id).Scan)
 	if err != nil {
 		return App{}, err
 	}
@@ -173,7 +173,7 @@ func (s *Store) UpdateComposeFile(ctx context.Context, id, composeFile string) e
 // GetPanelEnv returns environment variables managed in the panel UI (dotenv text), not the workspace .env file.
 func (s *Store) GetPanelEnv(ctx context.Context, appID string) (string, error) {
 	var v string
-	err := s.db.QueryRowContext(ctx, `SELECT COALESCE(panel_env,'') FROM apps WHERE id = ?`, appID).Scan(&v)
+	err := s.reader().QueryRowContext(ctx, `SELECT COALESCE(panel_env,'') FROM apps WHERE id = ?`, appID).Scan(&v)
 	if err != nil {
 		return "", err
 	}
@@ -207,7 +207,7 @@ func (s *Store) BatchAppComposeHints(ctx context.Context, ids []string) (map[str
 	}
 	q := `SELECT a.id, COALESCE(a.source_type,''), COALESCE(a.panel_env,''), COALESCE(g.repo_url,'') ` +
 		`FROM apps a LEFT JOIN app_git_configs g ON g.app_id = a.id WHERE a.id IN (` + ph + `)`
-	rows, err := s.db.QueryContext(ctx, q, args...)
+	rows, err := s.reader().QueryContext(ctx, q, args...)
 	if err != nil {
 		return nil, err
 	}

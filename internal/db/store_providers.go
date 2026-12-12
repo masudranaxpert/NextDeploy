@@ -15,7 +15,7 @@ func (s *Store) ListGitProviders(ctx context.Context, userID *int64) ([]GitProvi
 	} else {
 		query = `SELECT id,user_id,name,provider,token,refresh_token,expires_at,notes,created_at,updated_at FROM git_providers ORDER BY id ASC`
 	}
-	rows, err := s.db.QueryContext(ctx, query, args...)
+	rows, err := s.reader().QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -43,7 +43,7 @@ func (s *Store) GetGitProvider(ctx context.Context, id int64) (GitProvider, erro
 	var p GitProvider
 	var ca, ua string
 	var uid sql.NullInt64
-	err := s.db.QueryRowContext(ctx, `SELECT id,user_id,name,provider,token,refresh_token,expires_at,notes,created_at,updated_at FROM git_providers WHERE id=?`, id).
+	err := s.reader().QueryRowContext(ctx, `SELECT id,user_id,name,provider,token,refresh_token,expires_at,notes,created_at,updated_at FROM git_providers WHERE id=?`, id).
 		Scan(&p.ID, &uid, &p.Name, &p.Provider, &p.Token, &p.RefreshToken, &p.ExpiresAt, &p.Notes, &ca, &ua)
 	if err != nil {
 		return GitProvider{}, err
@@ -112,7 +112,7 @@ func (s *Store) GetGitHubProviderDetail(ctx context.Context, providerID int64) (
 	var d GitHubProviderDetail
 	var created, updated string
 	var createdVia int
-	err := s.db.QueryRowContext(ctx, `
+	err := s.reader().QueryRowContext(ctx, `
 SELECT provider_id, github_app_id, client_id, client_secret, private_key_pem, webhook_secret,
        installation_id, account_login, app_slug, manifest_state, created_via_manifest, created_at, updated_at
 FROM github_provider_details WHERE provider_id=?`, providerID).Scan(
@@ -132,7 +132,7 @@ func (s *Store) GetGitHubProviderDetailByManifestState(ctx context.Context, stat
 	var d GitHubProviderDetail
 	var created, updated string
 	var createdVia int
-	err := s.db.QueryRowContext(ctx, `
+	err := s.reader().QueryRowContext(ctx, `
 SELECT provider_id, github_app_id, client_id, client_secret, private_key_pem, webhook_secret,
        installation_id, account_login, app_slug, manifest_state, created_via_manifest, created_at, updated_at
 FROM github_provider_details WHERE manifest_state=?`, state).Scan(
@@ -174,7 +174,7 @@ ON CONFLICT(provider_id) DO UPDATE SET
 }
 
 func (s *Store) ListGitHubProviderDetails(ctx context.Context) ([]GitHubProviderDetail, error) {
-	rows, err := s.db.QueryContext(ctx, `
+	rows, err := s.reader().QueryContext(ctx, `
 SELECT provider_id, github_app_id, client_id, client_secret, private_key_pem, webhook_secret,
        installation_id, account_login, app_slug, manifest_state, created_via_manifest, created_at, updated_at
 FROM github_provider_details ORDER BY provider_id ASC`)
@@ -203,7 +203,7 @@ FROM github_provider_details ORDER BY provider_id ASC`)
 
 func (s *Store) GetAppSourceType(ctx context.Context, appID string) string {
 	var v string
-	_ = s.db.QueryRowContext(ctx, `SELECT source_type FROM apps WHERE id=?`, appID).Scan(&v)
+	_ = s.reader().QueryRowContext(ctx, `SELECT source_type FROM apps WHERE id=?`, appID).Scan(&v)
 	if v == "" {
 		return "files"
 	}

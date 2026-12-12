@@ -15,13 +15,20 @@ import (
 
 // RunProxy handles all Caddy proxy and custom route management under 'nd proxy'.
 func RunProxy(cl *client.Client, args []string) error {
-	if len(args) == 0 || args[0] == "-h" || args[0] == "--help" {
+	if len(args) == 0 {
 		printProxyHelp()
 		return nil
 	}
 
 	sub := args[0]
 	rest := args[1:]
+	if sub == "engine" && HasHelpOption(rest) {
+		return runProxyEngine(cl, rest)
+	}
+	if HasHelpOption(args) {
+		printProxyHelp()
+		return nil
+	}
 
 	switch sub {
 	case "list", "ls":

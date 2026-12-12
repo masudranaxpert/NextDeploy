@@ -82,7 +82,7 @@ func (s *Store) ListProxyRoutes(ctx context.Context, userID *int64) ([]ProxyRout
 		args = append(args, *userID)
 	}
 	query += `ORDER BY pr.domain`
-	rows, err := s.db.QueryContext(ctx, query, args...)
+	rows, err := s.reader().QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -99,7 +99,7 @@ func (s *Store) ListProxyRoutes(ctx context.Context, userID *int64) ([]ProxyRout
 }
 
 func (s *Store) GetProxyRoute(ctx context.Context, id int64) (ProxyRoute, error) {
-	return scanProxyRoute(s.db.QueryRowContext(ctx, `SELECT `+proxyRouteCols+` FROM proxy_routes pr LEFT JOIN users u ON pr.user_id = u.id WHERE pr.id = ?`, id))
+	return scanProxyRoute(s.reader().QueryRowContext(ctx, `SELECT `+proxyRouteCols+` FROM proxy_routes pr LEFT JOIN users u ON pr.user_id = u.id WHERE pr.id = ?`, id))
 }
 
 var ErrDomainTaken = errors.New("this domain is already used")
@@ -118,10 +118,10 @@ func (s *Store) DomainInUseExceptApp(ctx context.Context, domain, exceptAppID st
 		return "", false
 	}
 	var x string
-	if err := s.db.QueryRowContext(ctx, `SELECT app_id FROM app_domains WHERE lower(domain) IN (?, ?, ?) AND app_id != ? LIMIT 1`, d, "www."+d, strings.TrimPrefix(d, "www."), strings.TrimSpace(exceptAppID)).Scan(&x); err == nil {
+	if err := s.reader().QueryRowContext(ctx, `SELECT app_id FROM app_domains WHERE lower(domain) IN (?, ?, ?) AND app_id != ? LIMIT 1`, d, "www."+d, strings.TrimPrefix(d, "www."), strings.TrimSpace(exceptAppID)).Scan(&x); err == nil {
 		return "an app", true
 	}
-	if err := s.db.QueryRowContext(ctx, `SELECT id FROM proxy_routes WHERE lower(domain) IN (?, ?, ?) AND id != ? LIMIT 1`, d, "www."+d, strings.TrimPrefix(d, "www."), exceptRouteID).Scan(&x); err == nil {
+	if err := s.reader().QueryRowContext(ctx, `SELECT id FROM proxy_routes WHERE lower(domain) IN (?, ?, ?) AND id != ? LIMIT 1`, d, "www."+d, strings.TrimPrefix(d, "www."), exceptRouteID).Scan(&x); err == nil {
 		return "another route", true
 	}
 	if pd := strings.ToLower(strings.TrimSpace(s.GetSetting(ctx, "panel_domain"))); pd != "" && (pd == d || pd == "www."+d || "www."+pd == d) {

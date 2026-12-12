@@ -374,6 +374,43 @@ func friendlyBackupError(msg string) string {
 	return msg
 }
 
+// backupScheduleItem is the API shape of one scheduled backup (db.BackupSchedule has no JSON tags).
+type backupScheduleItem struct {
+	ID              int64  `json:"id"`
+	AppID           string `json:"app_id"`
+	DestinationID   int64  `json:"destination_id"`
+	BackupType      string `json:"backup_type"`
+	VolumeNames     string `json:"volume_names,omitempty"`
+	CronExpression  string `json:"cron_expression"`
+	RetentionCount  int    `json:"retention_count"`
+	KeepCount       int    `json:"keep_count"`
+	Enabled         bool   `json:"enabled"`
+	PauseContainers bool   `json:"pause_containers"`
+	LastRun         string `json:"last_run_at,omitempty"`
+	CreatedAt       string `json:"created_at"`
+}
+
+func backupSchedulesJSON(rows []db.BackupSchedule) []backupScheduleItem {
+	out := make([]backupScheduleItem, 0, len(rows))
+	for _, r := range rows {
+		out = append(out, backupScheduleItem{
+			ID:              r.ID,
+			AppID:           r.AppID,
+			DestinationID:   r.DestinationID,
+			BackupType:      r.BackupType,
+			VolumeNames:     r.VolumeNames,
+			CronExpression:  r.CronExpression,
+			RetentionCount:  r.RetentionCount,
+			KeepCount:       r.RetentionCount,
+			Enabled:         r.Enabled,
+			PauseContainers: r.PauseContainers,
+			LastRun:         r.LastRun,
+			CreatedAt:       r.CreatedAt,
+		})
+	}
+	return out
+}
+
 // APIBackupManual triggers a manual backup for an application.
 // POST /api/v1/backups/manual
 func (p *Panel) APIBackupManual(c *fiber.Ctx) error {
@@ -387,17 +424,26 @@ func (p *Panel) APIBackupManual(c *fiber.Ctx) error {
 		AppID  string `json:"app_id"`
 		DestID int64  `json:"dest_id"`
 	}
-	if err := c.BodyParser(&req); err != nil || req.AppID == "" {
+	if err := c.BodyParser(&req); err != nil || strings.TrimSpace(req.AppID) == "" {
 		return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": "app_id is required"})
 	}
+	req.AppID = strings.TrimSpace(req.AppID)
 
 	allowed, err := p.CanAccessApp(ctx, u.ID, u.Role, req.AppID, db.CollabRoleDeveloper)
 	if err != nil || !allowed {
 		return c.Status(fiber.StatusForbidden).JSON(fiber.Map{"error": "forbidden"})
 	}
 
-	dest, err := p.DB.GetBackupDestination(ctx, req.DestID)
-	if err != nil {
+	var dest db.BackupDestination
+	if req.DestID > 0 {
+		dest, err = p.DB.GetBackupDestination(ctx, req.DestID)
+		if err != nil {
+			return c.Status(fiber.StatusNotFound).JSON(fiber.Map{"error": "destination not found"})
+		}
+		if !canUseBackupDestination(c, dest) {
+			return c.Status(fiber.StatusForbidden).JSON(fiber.Map{"error": "forbidden"})
+		}
+	} else {
 		var ownerPtr *int64
 		if u.Role != db.RoleAdmin {
 			ownerPtr = &u.ID
@@ -409,9 +455,7 @@ func (p *Panel) APIBackupManual(c *fiber.Ctx) error {
 		dest = dests[0]
 	}
 
-	c.Params("id", req.AppID)
-	c.Params("destid", strconv.FormatInt(dest.ID, 10))
-	return p.AppBackupManual(c)
+	return p.executeAppBackupManual(c, req.AppID, dest.ID)
 }
 
 // APIBackupRestore triggers a backup restore.
@@ -438,9 +482,7 @@ func (p *Panel) APIBackupRestore(c *fiber.Ctx) error {
 		return c.Status(fiber.StatusForbidden).JSON(fiber.Map{"error": "forbidden"})
 	}
 
-	c.Params("id", hist.AppID)
-	c.Params("historyid", strconv.FormatInt(historyID, 10))
-	return p.AppBackupRestore(c)
+	return p.executeAppBackupRestore(c, hist.AppID, historyID)
 }
 
 // APIBackupSchedulesList lists backup schedules.
@@ -462,7 +504,7 @@ func (p *Panel) APIBackupSchedulesList(c *fiber.Ctx) error {
 		if err != nil {
 			return c.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"error": err.Error()})
 		}
-		return c.JSON(schedules)
+		return c.JSON(backupSchedulesJSON(schedules))
 	}
 
 	var apps []db.App
@@ -481,28 +523,33 @@ func (p *Panel) APIBackupSchedulesList(c *fiber.Ctx) error {
 		schedules, _ := p.DB.ListBackupSchedules(ctx, a.ID)
 		allSchedules = append(allSchedules, schedules...)
 	}
-	if allSchedules == nil {
-		allSchedules = []db.BackupSchedule{}
-	}
-	return c.JSON(allSchedules)
+	return c.JSON(backupSchedulesJSON(allSchedules))
 }
 
 // APIBackupScheduleCreate creates a backup schedule.
 // POST /api/v1/backups/schedules
 func (p *Panel) APIBackupScheduleCreate(c *fiber.Ctx) error {
-	var body struct {
-		AppID       string `json:"app_id"`
-		DestID      int64  `json:"dest_id"`
-		CronExpr    string `json:"cron"`
-		KeepCount   int    `json:"retention"`
-		IncludeCode bool   `json:"include_code"`
+	ctx := c.UserContext()
+	u, ok := currentUser(c)
+	if !ok {
+		return c.Status(fiber.StatusUnauthorized).JSON(fiber.Map{"error": "unauthorized"})
 	}
-	if err := c.BodyParser(&body); err != nil || body.AppID == "" || body.DestID == 0 {
+
+	var body struct {
+		AppID  string `json:"app_id"`
+		DestID int64  `json:"dest_id"`
+	}
+	if err := c.BodyParser(&body); err != nil || strings.TrimSpace(body.AppID) == "" || body.DestID <= 0 {
 		return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": "app_id and dest_id are required"})
 	}
-	c.Params("id", body.AppID)
-	c.Params("destid", strconv.FormatInt(body.DestID, 10))
-	return p.AppBackupScheduleCreate(c)
+	body.AppID = strings.TrimSpace(body.AppID)
+
+	allowed, err := p.CanAccessApp(ctx, u.ID, u.Role, body.AppID, db.CollabRoleDeveloper)
+	if err != nil || !allowed {
+		return c.Status(fiber.StatusForbidden).JSON(fiber.Map{"error": "forbidden"})
+	}
+
+	return p.executeAppBackupScheduleCreate(c, body.AppID, body.DestID)
 }
 
 // APIBackupHistoryLog returns the log for a backup history record.

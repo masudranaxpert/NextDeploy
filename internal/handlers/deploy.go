@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"panel/internal/caddy"
+	"panel/internal/db"
 	"panel/internal/dockerapi"
 	"panel/internal/dockerx"
 	"panel/internal/proxy"
@@ -155,6 +156,85 @@ type deployRunWriter struct {
 	r *DeployRun
 }
 
+func (r *DeployRun) logLine(line string) {
+	r.Mu.Lock()
+	r.writeTimestampedLineLocked(line)
+	r.Mu.Unlock()
+}
+
+func (p *Panel) tryReserveAppLifecycle(appID, action string) (func(), error) {
+	r := p.GetDeployRun(appID)
+	r.Mu.Lock()
+	if r.Running {
+		activeJobID := r.JobID
+		activeAction := r.Action
+		r.Mu.Unlock()
+		return nil, fmt.Errorf("busy: %s (%s) is already in progress for app %q", activeAction, activeJobID, appID)
+	}
+	r.Running = true
+	r.Action = action
+	r.JobID = fmt.Sprintf("op_%s_%d", appID, time.Now().UnixNano()/1e6)
+	r.FinishedAt = time.Time{}
+	r.Mu.Unlock()
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			r.Mu.Lock()
+			r.Running = false
+			r.FinishedAt = time.Now()
+			r.Mu.Unlock()
+		})
+	}, nil
+}
+
+func (p *Panel) waitForOtherSlotsStopped(ctx context.Context, app db.App, appID, targetSlot, slotProject string, timeout time.Duration) error {
+	deadline := time.Now().Add(timeout)
+	checkProjects := make(map[string]bool)
+	for _, slot := range []string{"blue", "green"} {
+		if slot == targetSlot {
+			continue
+		}
+		if proj := strings.TrimSpace(p.SlotProjectName(app, appID, slot)); proj != "" && proj != slotProject {
+			checkProjects[proj] = true
+		}
+	}
+	for _, cand := range p.ComposeProjectCandidates(ctx, app, appID) {
+		cand = strings.TrimSpace(cand)
+		if cand != "" && cand != slotProject {
+			checkProjects[cand] = true
+		}
+	}
+	if len(checkProjects) == 0 {
+		return nil
+	}
+
+	for {
+		var stillRunning []string
+		for proj := range checkProjects {
+			rows, err := dockerapi.ComposePS(ctx, proj)
+			if err != nil {
+				continue
+			}
+			for _, row := range rows {
+				if strings.EqualFold(row.State, "running") || strings.HasPrefix(strings.ToLower(row.Status), "up") {
+					stillRunning = append(stillRunning, row.Name)
+				}
+			}
+		}
+		if len(stillRunning) == 0 {
+			return nil
+		}
+		if time.Now().After(deadline) {
+			return fmt.Errorf("timed out waiting for previous slot containers to stop (%s)", strings.Join(stillRunning, ", "))
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(250 * time.Millisecond):
+		}
+	}
+}
+
 func (r *DeployRun) writeTimestampedLineLocked(line string) {
 	line = strings.TrimRight(line, "\r\n")
 	if line == "" {
@@ -286,13 +366,15 @@ func (p *Panel) StartComposeJob(id, project string, composePaths []string, actio
 
 			bindings, syncErr := p.SyncAppSlotComposeCtx(runCtx, id, targetSlot, isPinnedMode)
 			if syncErr != nil {
-				r.writeTimestampedLineLocked("[error] Failed to generate slot compose: " + syncErr.Error())
+				r.logLine("[error] Failed to generate slot compose: " + syncErr.Error())
 			}
 			slotProject := p.SlotProjectName(app, id, targetSlot)
 			slotPaths := p.EffectiveComposePathsForSlot(runCtx, app, id, targetSlot)
 
-			// Direct host-bound ports (DB/TCP/UDP) cannot overlap between Blue and Green slots;
-			// stop any running old stack for this app first so the target slot can bind cleanly.
+			// Direct host-bound ports (DB/TCP/UDP) cannot overlap between Blue and Green slots,
+			// and databases / other servers that own a shared persistent volume must never run in
+			// two slots at once. Pull/build first while the active slot still serves, then stop the
+			// old slot and enforce a hard zero-running barrier before starting the new slot.
 			hasDirectPort := false
 			for _, b := range bindings {
 				if b.Direct {
@@ -300,23 +382,7 @@ func (p *Panel) StartComposeJob(id, project string, composePaths []string, actio
 					break
 				}
 			}
-			if !isPinnedMode && hasDirectPort {
-				r.writeTimestampedLineLocked("[ports] Releasing direct host-bound ports from previous stack before deploying target slot...")
-				for _, otherSlot := range []string{"blue", "green"} {
-					if otherSlot == targetSlot {
-						continue
-					}
-					prevProj := p.SlotProjectName(app, id, otherSlot)
-					prevPaths := p.EffectiveComposePathsForSlot(runCtx, app, id, otherSlot)
-					_ = dockerx.ComposeDown(runCtx, dir, prevPaths, prevProj, nil, envFiles)
-					_ = dockerapi.RemoveContainersByComposeProject(runCtx, prevProj)
-				}
-				p.StopOtherComposeStacks(runCtx, app, id, slotProject)
-			}
 
-			// Databases and other servers that own a named volume must never run in two slots at
-			// once: both copies would write the same data files and corrupt them. Build the new
-			// images while the old slot still serves, then stop the old slot, then start the new one.
 			var stateful []string
 			var baseCompose []byte
 			if base, _, ok := p.EffectiveBaseCompose(runCtx, app, id); ok {
@@ -325,17 +391,36 @@ func (p *Panel) StartComposeJob(id, project string, composePaths []string, actio
 			}
 			blocked := false
 			stoppedPrevious := false
+			usedPreBuild := false
 			if len(stateful) > 0 && isPinnedMode {
 				blocked = true
-				r.writeTimestampedLineLocked(fmt.Sprintf("[stateful] ✖ Preview slot not started: %s keep(s) data in a shared volume, and a preview would run a second copy on the same data. Unpin the app to deploy.", strings.Join(stateful, ", ")))
+				r.logLine(fmt.Sprintf("[stateful] ✖ Preview slot not started: %s keep(s) data in a shared volume, and a preview would run a second copy on the same data. Unpin the app to deploy.", strings.Join(stateful, ", ")))
 				res = dockerx.Result{OK: false, Output: "preview slot refused: stateful services " + strings.Join(stateful, ", ")}
-			} else if len(stateful) > 0 && !hasDirectPort {
-				r.writeTimestampedLineLocked(fmt.Sprintf("[stateful] %s keep(s) data in a shared volume and must run once. Building first; the previous slot stops right before the new one starts.", strings.Join(stateful, ", ")))
-				if bres := dockerx.ComposeBuild(runCtx, dir, slotPaths, slotProject, stream, envFiles); !bres.OK {
-					blocked = true
-					res = bres
-					r.writeTimestampedLineLocked("[stateful] ✖ Build failed. The running slot was not touched.")
+			} else if !isPinnedMode && (len(stateful) > 0 || hasDirectPort) {
+				usedPreBuild = true
+				if len(stateful) > 0 {
+					r.logLine(fmt.Sprintf("[stateful] %s keep(s) data in a shared volume and must run once. Building first; the previous slot stops right before the new one starts.", strings.Join(stateful, ", ")))
 				} else {
+					r.logLine("[ports] Preparing target slot images before releasing direct host-bound ports from previous stack...")
+				}
+				if action == "Redeploy (pull + up)" || strings.HasPrefix(action, "Webhook") {
+					if pullRes := dockerx.ComposePull(runCtx, dir, slotPaths, slotProject, stream, envFiles); !pullRes.OK {
+						blocked = true
+						res = pullRes
+						r.logLine("[stateful] ✖ Image pull failed. The running slot was not touched.")
+					}
+				}
+				if !blocked {
+					if bres := dockerx.ComposeBuild(runCtx, dir, slotPaths, slotProject, stream, envFiles); !bres.OK {
+						blocked = true
+						res = bres
+						r.logLine("[stateful] ✖ Build failed. The running slot was not touched.")
+					}
+				}
+				if !blocked {
+					if hasDirectPort && len(stateful) == 0 {
+						r.logLine("[ports] Releasing direct host-bound ports from previous stack before deploying target slot...")
+					}
 					for _, otherSlot := range []string{"blue", "green"} {
 						if otherSlot == targetSlot {
 							continue
@@ -347,22 +432,33 @@ func (p *Panel) StartComposeJob(id, project string, composePaths []string, actio
 					}
 					p.StopOtherComposeStacks(runCtx, app, id, slotProject)
 					stoppedPrevious = currentSlot != ""
+					if len(stateful) > 0 {
+						if berr := p.waitForOtherSlotsStopped(runCtx, app, id, targetSlot, slotProject, 10*time.Second); berr != nil {
+							blocked = true
+							res = dockerx.Result{OK: false, Output: berr.Error()}
+							r.logLine("[stateful] ✖ " + berr.Error())
+						}
+					}
 				}
 			}
 
 			if blocked {
 				// nothing started; the active slot keeps serving
 			} else if isPinnedMode {
-				r.writeTimestampedLineLocked(fmt.Sprintf("[pinned-mode] Production is pinned on Slot %s. Deploying preview release to Slot %s...", pinnedSlot, targetSlot))
+				r.logLine(fmt.Sprintf("[pinned-mode] Production is pinned on Slot %s. Deploying preview release to Slot %s...", pinnedSlot, targetSlot))
 			} else {
-				r.writeTimestampedLineLocked(fmt.Sprintf("[zero-downtime] Deploying Slot %s (active production: %s)...", targetSlot, currentSlot))
+				r.logLine(fmt.Sprintf("[zero-downtime] Deploying Slot %s (active production: %s)...", targetSlot, currentSlot))
 			}
 			if !blocked {
-				res = fn(runCtx, dir, slotPaths, slotProject, stream, envFiles)
+				if usedPreBuild {
+					res = dockerx.ComposeUpNoBuild(runCtx, dir, slotPaths, slotProject, stream, envFiles)
+				} else {
+					res = fn(runCtx, dir, slotPaths, slotProject, stream, envFiles)
+				}
 			}
 
 			if res.OK {
-				r.writeTimestampedLineLocked("[readiness] Verifying health and socket readiness...")
+				r.logLine("[readiness] Verifying health and socket readiness...")
 				domains, _ := p.DB.ListAppDomains(runCtx, id)
 
 				rows, psRes := dockerx.ComposePS(runCtx, dir, slotPaths, slotProject, envFiles)
@@ -377,7 +473,7 @@ func (p *Panel) StartComposeJob(id, project string, composePaths []string, actio
 							Timeout:                 60 * time.Second,
 							LogW:                    stream,
 						}); err != nil {
-							r.writeTimestampedLineLocked(fmt.Sprintf("[readiness] ✖ Probe failed for %s: %v. Aborting deployment, active slot %s untouched.", row.Name, err, currentSlot))
+							r.logLine(fmt.Sprintf("[readiness] ✖ Probe failed for %s: %v. Aborting deployment, active slot %s untouched.", row.Name, err, currentSlot))
 							_ = dockerx.ComposeDown(runCtx, dir, slotPaths, slotProject, nil, envFiles)
 							res.OK = false
 							break
@@ -389,9 +485,7 @@ func (p *Panel) StartComposeJob(id, project string, composePaths []string, actio
 					if isPinnedMode {
 						// Keep active_slot pinned, update standby_slot to the preview slot, and leave both running!
 						_ = p.DB.UpdateAppSlots(runCtx, id, pinnedSlot, targetSlot)
-						r.Mu.Lock()
-						r.writeTimestampedLineLocked(fmt.Sprintf("[pinned-mode] ✓ Preview slot %s is live and healthy! Production remains pinned on slot %s.", targetSlot, pinnedSlot))
-						r.Mu.Unlock()
+						r.logLine(fmt.Sprintf("[pinned-mode] ✓ Preview slot %s is live and healthy! Production remains pinned on slot %s.", targetSlot, pinnedSlot))
 						p.syncProxyCutoverForDeploy(runCtx, id, targetSlot, "app_preview", r)
 						p.triggerRootCaddySync()
 						go func() {
@@ -401,9 +495,7 @@ func (p *Panel) StartComposeJob(id, project string, composePaths []string, actio
 						}()
 					} else {
 						_ = p.DB.UpdateAppSlots(runCtx, id, targetSlot, currentSlot)
-						r.Mu.Lock()
-						r.writeTimestampedLineLocked(fmt.Sprintf("[zero-downtime] ✓ Atomic cutover completed. Active slot is now %s.", targetSlot))
-						r.Mu.Unlock()
+						r.logLine(fmt.Sprintf("[zero-downtime] ✓ Atomic cutover completed. Active slot is now %s.", targetSlot))
 						// Cutover file-rendered proxies (Angie/Ferron) BEFORE stopping the previous slot so live traffic never hits a dead upstream (503).
 						p.syncProxyCutoverForDeploy(runCtx, id, targetSlot, "app_cutover", r)
 						// Tear down every other compose project candidate (blue/green/legacy) so only targetSlot runs
@@ -411,16 +503,12 @@ func (p *Panel) StartComposeJob(id, project string, composePaths []string, actio
 							if otherSlot == targetSlot {
 								continue
 							}
-							r.Mu.Lock()
-							r.writeTimestampedLineLocked(fmt.Sprintf("[connection-draining] Stopping inactive slot %s so proxy only routes to %s...", otherSlot, targetSlot))
-							r.Mu.Unlock()
+							r.logLine(fmt.Sprintf("[connection-draining] Stopping inactive slot %s so proxy only routes to %s...", otherSlot, targetSlot))
 							prevProj := p.SlotProjectName(app, id, otherSlot)
 							prevPaths := p.EffectiveComposePathsForSlot(runCtx, app, id, otherSlot)
 							_ = dockerx.ComposeDown(runCtx, dir, prevPaths, prevProj, nil, envFiles)
 							_ = dockerapi.RemoveContainersByComposeProject(runCtx, prevProj)
-							r.Mu.Lock()
-							r.writeTimestampedLineLocked(fmt.Sprintf("[connection-draining] Slot %s stopped cleanly.", otherSlot))
-							r.Mu.Unlock()
+							r.logLine(fmt.Sprintf("[connection-draining] Slot %s stopped cleanly.", otherSlot))
 						}
 						p.StopOtherComposeStacks(runCtx, app, id, slotProject)
 						p.triggerRootCaddySync()
@@ -432,7 +520,7 @@ func (p *Panel) StartComposeJob(id, project string, composePaths []string, actio
 					}
 				}
 			} else if !blocked {
-				r.writeTimestampedLineLocked("[zero-downtime] Compose build/up failed on target slot. Keeping active slot running.")
+				r.logLine("[zero-downtime] Compose build/up failed on target slot. Keeping active slot running.")
 				_ = dockerx.ComposeDown(runCtx, dir, slotPaths, slotProject, nil, envFiles)
 			}
 
@@ -445,13 +533,13 @@ func (p *Panel) StartComposeJob(id, project string, composePaths []string, actio
 				}
 				// The previous slot was stopped for its database; bring it back.
 				if stoppedPrevious {
-					r.writeTimestampedLineLocked(fmt.Sprintf("[stateful] Restarting the previous slot %s...", currentSlot))
+					r.logLine(fmt.Sprintf("[stateful] Restarting the previous slot %s...", currentSlot))
 					prevProj := p.SlotProjectName(app, id, currentSlot)
 					prevPaths := p.EffectiveComposePathsForSlot(runCtx, app, id, currentSlot)
 					if up := dockerx.ComposeUpNoBuild(runCtx, dir, prevPaths, prevProj, stream, envFiles); up.OK {
-						r.writeTimestampedLineLocked(fmt.Sprintf("[stateful] ✓ Slot %s is running again.", currentSlot))
+						r.logLine(fmt.Sprintf("[stateful] ✓ Slot %s is running again.", currentSlot))
 					} else {
-						r.writeTimestampedLineLocked(fmt.Sprintf("[stateful] ✖ Could not restart slot %s; start the app again from the panel.", currentSlot))
+						r.logLine(fmt.Sprintf("[stateful] ✖ Could not restart slot %s; start the app again from the panel.", currentSlot))
 					}
 				}
 				p.syncProxyCutoverForDeploy(runCtx, id, currentSlot, "app_rollback_ports", r)

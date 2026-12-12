@@ -24,11 +24,17 @@ export interface ProviderStatus {
 
 export interface ProvidersConfig {
   loginProviders?: LoginProvider[];
-  openai: ProviderStatus;
-  anthropic: ProviderStatus;
-  deepseek: ProviderStatus;
-  gemini: ProviderStatus;
-  ollama: ProviderStatus;
+  openai?: ProviderStatus;
+  anthropic?: ProviderStatus;
+  deepseek?: ProviderStatus;
+  gemini?: ProviderStatus;
+  google?: ProviderStatus;
+  openrouter?: ProviderStatus;
+  xai?: ProviderStatus;
+  groq?: ProviderStatus;
+  mistral?: ProviderStatus;
+  ollama?: ProviderStatus;
+  [key: string]: LoginProvider[] | ProviderStatus | undefined;
 }
 
 export interface ApprovalRequest {
@@ -117,12 +123,26 @@ export interface ContextUsage {
   percent: number;
 }
 
+export interface QueueState {
+  steering: string[];
+  followUp: string[];
+  liveSteered: number;
+}
+
+export interface RestoredQueuedMessage {
+  text: string;
+  images?: Array<{ data: string; mimeType: string }>;
+}
+
 export interface CopilotStatus {
   running: boolean;
   active: boolean;
   autonomyMode: AutonomyMode;
   binaryPath?: string;
   needsLogin?: boolean;
+  activeSessionPath?: string;
+  activeSessionId?: string;
+  queue?: QueueState;
 }
 
 export interface WorkDir {
@@ -144,6 +164,12 @@ export interface UiPrompt {
   title: string;
   options?: string[];
   prefill?: string;
+  approval?: boolean;
+}
+
+export interface FormPrompt {
+  id: string;
+  html: string;
 }
 
 export interface Subagent {
@@ -153,7 +179,22 @@ export interface Subagent {
   description?: string;
   status: string; // started | running | completed | failed | aborted
   startedAt: number;
+  endedAt?: number;
+  lastUpdate?: number;
   detached?: boolean;
+}
+
+export interface LiveTurnSnapshot {
+  active: boolean;
+  sessionPath?: string;
+  sessionId?: string;
+  startedAt?: number;
+  messages?: Array<Record<string, any>>;
+  queue?: QueueState;
+  pendingApproval?: ApprovalRequest;
+  pendingInput?: UiPrompt;
+  pendingAsk?: AskPrompt;
+  pendingForm?: FormPrompt;
 }
 
 export interface AskOption {

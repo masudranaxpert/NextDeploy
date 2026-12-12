@@ -27,13 +27,17 @@ func (m *Manager) requestApproval(ctx context.Context, tool, title, message stri
 		m.mu.Unlock()
 	}()
 
+	appr := &ApprovalRequest{ID: id, Title: title, Message: message, Tool: tool}
+	m.setPendingApproval(appr)
+	defer m.clearPendingApproval(id)
+
 	m.broadcast(AgentEvent{
 		Type:     "approval_required",
-		Approval: &ApprovalRequest{ID: id, Title: title, Message: message, Tool: tool},
+		Approval: appr,
 	})
 	select {
-	case ok := <-ch:
-		return ok
+	case ok, open := <-ch:
+		return open && ok
 	case <-ctx.Done():
 		return false
 	case <-time.After(5 * time.Minute):
@@ -47,6 +51,9 @@ func (m *Manager) engine(ctx context.Context) (*omprpc.Client, error) {
 
 // NewSession starts a fresh omp conversation (clears context).
 func (m *Manager) NewSession(ctx context.Context) error {
+	if m.activePrompt.Load() {
+		return fmt.Errorf("agent is busy; stop the current turn first")
+	}
 	c, err := m.engine(ctx)
 	if err != nil {
 		return err
@@ -58,6 +65,7 @@ func (m *Manager) NewSession(ctx context.Context) error {
 	if res.Cancelled {
 		return fmt.Errorf("new session was cancelled by an extension")
 	}
+	m.clearLiveTurn()
 	go m.pushState(c)
 	return nil
 }
@@ -90,15 +98,59 @@ func (m *Manager) SessionStats(ctx context.Context) (omprpc.SessionStats, error)
 
 // QueueMessage delivers a message to a running turn: "steer" interrupts at the
 // next opportunity, "followUp" runs after the turn finishes.
-func (m *Manager) QueueMessage(ctx context.Context, message string, followUp bool) error {
+func (m *Manager) QueueMessage(ctx context.Context, message string, images []omprpc.ImageContent, followUp bool) error {
 	c, err := m.engine(ctx)
 	if err != nil {
 		return err
 	}
 	if followUp {
-		return c.FollowUp(ctx, omprpc.FollowUpCommand{Message: message})
+		return c.FollowUp(ctx, omprpc.FollowUpCommand{Message: message, Images: images})
 	}
-	return c.Steer(ctx, omprpc.SteerCommand{Message: message})
+	return c.Steer(ctx, omprpc.SteerCommand{Message: message, Images: images})
+}
+
+// RemoveQueuedMessage withdraws one pending queued message by its chip text.
+func (m *Manager) RemoveQueuedMessage(ctx context.Context, message string, queue string) (omprpc.RemoveQueuedMessageResult, error) {
+	c, err := m.engine(ctx)
+	if err != nil {
+		return omprpc.RemoveQueuedMessageResult{}, err
+	}
+	q := omprpc.QueuedMessageQueueSteering
+	if queue == string(omprpc.QueuedMessageQueueFollowUp) {
+		q = omprpc.QueuedMessageQueueFollowUp
+	}
+	res, err := c.RemoveQueuedMessage(ctx, omprpc.RemoveQueuedMessageCommand{
+		Message: message,
+		Queue:   q,
+	})
+	if err == nil {
+		go m.pushState(c)
+	}
+	return res, err
+}
+
+// PromoteQueuedMessage moves one queued follow-up to the end of the steering queue.
+func (m *Manager) PromoteQueuedMessage(ctx context.Context, message string) (omprpc.PromoteQueuedMessageResult, error) {
+	c, err := m.engine(ctx)
+	if err != nil {
+		return omprpc.PromoteQueuedMessageResult{}, err
+	}
+	res, err := c.PromoteQueuedMessage(ctx, omprpc.PromoteQueuedMessageCommand{
+		Message: message,
+	})
+	if err == nil {
+		go m.pushState(c)
+	}
+	return res, err
+}
+
+// DeliverQueuedNow aborts the active streaming generation and immediately delivers queued input.
+func (m *Manager) DeliverQueuedNow(ctx context.Context) (omprpc.AbortAndDeliverQueueResult, error) {
+	c, err := m.engine(ctx)
+	if err != nil {
+		return omprpc.AbortAndDeliverQueueResult{}, err
+	}
+	return c.AbortAndDeliverQueue(ctx)
 }
 
 // EngineSettings are the persisted omp toggles exposed in the UI.

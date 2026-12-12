@@ -175,6 +175,12 @@ func ComposeRecreate(ctx context.Context, projectDir string, composeFiles []stri
 	return runCompose(ctx, projectDir, composeFiles, project, logW, envFiles, args...)
 }
 
+// ComposePull pulls latest registry images for services without rebuilding local Dockerfiles.
+func ComposePull(ctx context.Context, projectDir string, composeFiles []string, project string, logW io.Writer, envFiles []string) Result {
+	fixLineEndings(projectDir)
+	return runCompose(ctx, projectDir, composeFiles, project, logW, envFiles, "pull", "--ignore-buildable")
+}
+
 // ComposePullUp pulls latest images then brings the stack up (redeploy without rebuild).
 func ComposePullUp(ctx context.Context, projectDir string, composeFiles []string, project string, logW io.Writer, envFiles []string) Result {
 	fixLineEndings(projectDir)

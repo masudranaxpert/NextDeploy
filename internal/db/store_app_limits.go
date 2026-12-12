@@ -18,7 +18,7 @@ type AppLimits struct {
 // GetAppLimits returns the project's limits; a project without any has the zero value.
 func (s *Store) GetAppLimits(ctx context.Context, appID string) (AppLimits, error) {
 	l := AppLimits{AppID: appID}
-	err := s.db.QueryRowContext(ctx, `SELECT memory_mb, cpus FROM app_limits WHERE app_id = ?`, appID).Scan(&l.MemoryMB, &l.CPUs)
+	err := s.reader().QueryRowContext(ctx, `SELECT memory_mb, cpus FROM app_limits WHERE app_id = ?`, appID).Scan(&l.MemoryMB, &l.CPUs)
 	if errors.Is(err, sql.ErrNoRows) {
 		return l, nil
 	}
@@ -40,7 +40,7 @@ func (s *Store) SetAppLimits(ctx context.Context, l AppLimits) error {
 
 // ListAppLimits returns every project that has a ceiling of its own.
 func (s *Store) ListAppLimits(ctx context.Context) ([]AppLimits, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT app_id, memory_mb, cpus FROM app_limits`)
+	rows, err := s.reader().QueryContext(ctx, `SELECT app_id, memory_mb, cpus FROM app_limits`)
 	if err != nil {
 		return nil, err
 	}

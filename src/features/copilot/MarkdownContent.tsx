@@ -1,8 +1,9 @@
-import React, { useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import ReactMarkdown, { type Components } from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 import { CheckIcon, CopyIcon } from 'lucide-react';
 
+import { copyToClipboard } from '@/lib/clipboard';
 import { cn } from '@/lib/utils';
 
 interface MarkdownContentProps {
@@ -12,10 +13,18 @@ interface MarkdownContentProps {
 
 function CodeBlock({ code, lang }: { code: string; lang: string }) {
   const [copied, setCopied] = useState(false);
+  const timerRef = useRef<number | null>(null);
+  useEffect(() => {
+    return () => {
+      if (timerRef.current !== null) window.clearTimeout(timerRef.current);
+    };
+  }, []);
   const copy = () => {
-    void navigator.clipboard?.writeText(code).then(() => {
+    void copyToClipboard(code).then((ok) => {
+      if (!ok) return;
       setCopied(true);
-      window.setTimeout(() => setCopied(false), 1800);
+      if (timerRef.current !== null) window.clearTimeout(timerRef.current);
+      timerRef.current = window.setTimeout(() => setCopied(false), 1800);
     });
   };
   return (
@@ -71,7 +80,7 @@ const components: Components = {
   // Fenced blocks arrive as <pre><code class="language-x">; inline code has no <pre>.
   pre: ({ children }) => {
     const child = React.Children.toArray(children)[0] as React.ReactElement<{ className?: string; children?: React.ReactNode }> | undefined;
-    const lang = /language-([\w-]+)/.exec(child?.props?.className || '')?.[1] || '';
+    const lang = /language-([^\s]+)/.exec(child?.props?.className || '')?.[1] || '';
     const code = String(child?.props?.children ?? '').replace(/\n$/, '');
     return <CodeBlock code={code} lang={lang} />;
   },
@@ -82,7 +91,7 @@ const components: Components = {
   ),
 };
 
-export const MarkdownContent: React.FC<MarkdownContentProps> = ({ content, isStreaming }) => {
+export const MarkdownContent: React.FC<MarkdownContentProps> = React.memo(({ content, isStreaming }) => {
   if (!content) {
     if (isStreaming) {
       return (
@@ -103,4 +112,4 @@ export const MarkdownContent: React.FC<MarkdownContentProps> = ({ content, isStr
       {isStreaming && <span className="ml-0.5 inline-block h-3.5 w-1.5 animate-pulse bg-sky-400 align-middle" />}
     </div>
   );
-};
+});

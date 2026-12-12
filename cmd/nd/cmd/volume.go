@@ -17,7 +17,7 @@ import (
 
 // RunVolume handles all volume operations under 'nd volume' or 'nd volumes'.
 func RunVolume(cl *client.Client, args []string) error {
-	if len(args) == 0 || args[0] == "-h" || args[0] == "--help" {
+	if len(args) == 0 || HasHelpOption(args) {
 		printVolumeHelp()
 		return nil
 	}

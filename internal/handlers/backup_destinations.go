@@ -180,8 +180,11 @@ func (p *Panel) BackupDestinationCreate(c *fiber.Ctx) error {
 				return c.Status(400).JSON(fiber.Map{"error": "Google Drive token exchange failed: " + terr.Error()})
 			}
 			if folderID == "" {
-				if fid, ferr := rclone.EnsureGoogleDriveFolder(c.UserContext(), token, "nextdeploy"); ferr == nil && fid != "" {
+				if fid, updatedTok, ferr := rclone.EnsureGoogleDriveFolderWithClient(c.UserContext(), clientID, clientSecret, token, "nextdeploy"); ferr == nil && fid != "" {
 					folderID = fid
+					if updatedTok != "" {
+						token = updatedTok
+					}
 				} else {
 					folderID = "root"
 				}
@@ -204,8 +207,11 @@ func (p *Panel) BackupDestinationCreate(c *fiber.Ctx) error {
 				return c.Status(400).JSON(fiber.Map{"error": terr.Error()})
 			}
 			if folderID == "" {
-				if ensuredID, ferr := rclone.EnsureGoogleDriveFolder(c.UserContext(), cleanToken, "nextdeploy"); ferr == nil && ensuredID != "" {
+				if ensuredID, updatedTok, ferr := rclone.EnsureGoogleDriveFolderWithClient(c.UserContext(), clientID, clientSecret, cleanToken, "nextdeploy"); ferr == nil && ensuredID != "" {
 					folderID = ensuredID
+					if updatedTok != "" {
+						cleanToken = updatedTok
+					}
 				} else {
 					folderID = "root"
 				}
@@ -346,6 +352,13 @@ func (p *Panel) BackupDestinationTest(c *fiber.Ctx) error {
 		if testErr != nil {
 			return c.Status(400).JSON(fiber.Map{"ok": false, "error": testErr.Error()})
 		}
+		activeToken := token
+		configChanged := false
+		if newToken != "" && newToken != token {
+			activeToken = newToken
+			configMap["token"] = newToken
+			configChanged = true
+		}
 		if about.User.EmailAddress != "" && about.User.EmailAddress != "Authorized" {
 			configMap["email"] = about.User.EmailAddress
 			configMap["display_name"] = about.User.DisplayName
@@ -353,23 +366,21 @@ func (p *Panel) BackupDestinationTest(c *fiber.Ctx) error {
 				configMap["storage_limit"] = about.StorageQuota.Limit
 				configMap["storage_used"] = about.StorageQuota.Usage
 			}
-			if configMap["folder_id"] == "" || configMap["folder_id"] == "root" {
-				if fid, ferr := rclone.EnsureGoogleDriveFolder(c.UserContext(), token, "nextdeploy"); ferr == nil && fid != "" {
-					configMap["folder_id"] = fid
-				} else {
-					configMap["folder_id"] = "root"
+			configChanged = true
+		}
+		if configMap["folder_id"] == "" || configMap["folder_id"] == "root" {
+			if fid, updatedTok, ferr := rclone.EnsureGoogleDriveFolderWithClient(c.UserContext(), clientID, clientSecret, activeToken, "nextdeploy"); ferr == nil && fid != "" {
+				configMap["folder_id"] = fid
+				if updatedTok != "" && updatedTok != activeToken {
+					activeToken = updatedTok
+					configMap["token"] = updatedTok
 				}
+			} else {
+				configMap["folder_id"] = "root"
 			}
-			_ = p.DB.UpdateBackupDestinationConfig(c.UserContext(), dest.ID, string(mustMarshal(configMap)))
-		} else if newToken != token && newToken != "" {
-			configMap["token"] = newToken
-			if configMap["folder_id"] == "" || configMap["folder_id"] == "root" {
-				if fid, ferr := rclone.EnsureGoogleDriveFolder(c.UserContext(), newToken, "nextdeploy"); ferr == nil && fid != "" {
-					configMap["folder_id"] = fid
-				} else {
-					configMap["folder_id"] = "root"
-				}
-			}
+			configChanged = true
+		}
+		if configChanged {
 			_ = p.DB.UpdateBackupDestinationConfig(c.UserContext(), dest.ID, string(mustMarshal(configMap)))
 		}
 		return c.JSON(fiber.Map{
@@ -462,8 +473,11 @@ func (p *Panel) BackupGDriveExchangeCode(c *fiber.Ctx) error {
 	}
 
 	if folderID == "" {
-		if fid, ferr := rclone.EnsureGoogleDriveFolder(c.UserContext(), token, "nextdeploy"); ferr == nil && fid != "" {
+		if fid, updatedTok, ferr := rclone.EnsureGoogleDriveFolderWithClient(c.UserContext(), clientID, clientSecret, token, "nextdeploy"); ferr == nil && fid != "" {
 			folderID = fid
+			if updatedTok != "" {
+				token = updatedTok
+			}
 		}
 	}
 
@@ -563,10 +577,13 @@ func (p *Panel) BackupGDriveCallback(c *fiber.Ctx) error {
 		return c.Redirect("/backup")
 	}
 
-	folderID, err := rclone.EnsureGoogleDriveFolder(c.UserContext(), token, "nextdeploy")
+	folderID, updatedTok, err := rclone.EnsureGoogleDriveFolderWithClient(c.UserContext(), parts[0], parts[1], token, "nextdeploy")
 	if err != nil {
 		SetFlashError(c, "Could not create Drive folder: "+err.Error())
 		return c.Redirect("/backup")
+	}
+	if updatedTok != "" {
+		token = updatedTok
 	}
 
 	config, _ := json.Marshal(map[string]string{

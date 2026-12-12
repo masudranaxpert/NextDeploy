@@ -127,9 +127,11 @@ export const CommandPaletteModal: React.FC<CommandPaletteProps> = ({
             const res = await backendApi.globalImagesPrune();
             if (res.ok) {
               toast.success('Successfully pruned unused Docker images');
+            } else {
+              toast.error(res.error || 'Failed to prune unused Docker images');
             }
-          } catch {
-            // ignore
+          } catch (err: any) {
+            toast.error(err?.message || 'Failed to prune unused Docker images');
           }
         },
       },
@@ -147,9 +149,11 @@ export const CommandPaletteModal: React.FC<CommandPaletteProps> = ({
             const res = await backendApi.globalContainersPrune();
             if (res.ok) {
               toast.success('Successfully pruned stopped containers');
+            } else {
+              toast.error(res.error || 'Failed to prune stopped containers');
             }
-          } catch {
-            // ignore
+          } catch (err: any) {
+            toast.error(err?.message || 'Failed to prune stopped containers');
           }
         },
       },
@@ -164,10 +168,14 @@ export const CommandPaletteModal: React.FC<CommandPaletteProps> = ({
         onSelect: async () => {
           onClose();
           try {
-            await backendApi.caddyContainerAction('restart');
-            toast.success('Restarted the reverse proxy');
-          } catch {
-            // ignore
+            const res = await backendApi.caddyContainerAction('restart');
+            if (res.ok) {
+              toast.success('Restarted the reverse proxy');
+            } else {
+              toast.error(res.error || 'Failed to restart reverse proxy');
+            }
+          } catch (err: any) {
+            toast.error(err?.message || 'Failed to restart reverse proxy');
           }
         },
       },
@@ -234,7 +242,7 @@ export const CommandPaletteModal: React.FC<CommandPaletteProps> = ({
         { tab: 'logs', label: 'Logs', kw: ['logs', 'tail', 'output'] },
         { tab: 'env', label: 'Environment', kw: ['env', 'secret', 'variable'] },
         { tab: 'files', label: 'Files', kw: ['files', 'code', 'upload'] },
-        { tab: 'deploy', label: 'Deployments', kw: ['deploy', 'rollback', 'history'] },
+        { tab: 'deployments', label: 'Deployments', kw: ['deploy', 'rollback', 'history'] },
         { tab: 'git', label: 'Git Settings', kw: ['git', 'repo', 'branch'] },
         { tab: 'domains', label: 'Domains & SSL', kw: ['domain', 'ssl', 'caddy'] },
         { tab: 'terminal', label: 'Container Shell', kw: ['terminal', 'exec', 'sh'] },
@@ -242,7 +250,7 @@ export const CommandPaletteModal: React.FC<CommandPaletteProps> = ({
 
       subtabs.forEach((st) => {
         list.push({
-          id: `app-${app.id}-${st.tab}`,
+          id: `app-subtab-${st.tab}-${app.id}`,
           category: 'Projects',
           title: `${app.name} · ${st.label}`,
           subtitle: `Jump directly to ${st.label.toLowerCase()} in ${app.name}`,
@@ -382,6 +390,9 @@ export const CommandPaletteModal: React.FC<CommandPaletteProps> = ({
       'act-migrate',
       'nav-terminal',
       'nav-proxy',
+      'nav-proxy-options',
+      'nav-proxy-routes',
+      'nav-shield-proxies',
       'nav-migrate',
       'nav-settings',
     ]);
@@ -401,7 +412,11 @@ export const CommandPaletteModal: React.FC<CommandPaletteProps> = ({
       // Prioritize: Actions, then Projects, then Navigation
       return base.filter((item) => {
         // Exclude deep subtabs in blank query to keep it clean
-        if (item.id.includes('-logs') || item.id.includes('-env') || item.id.includes('-files')) {
+        if (
+          item.id.startsWith('app-subtab-logs-') ||
+          item.id.startsWith('app-subtab-env-') ||
+          item.id.startsWith('app-subtab-files-')
+        ) {
           return false;
         }
         return true;

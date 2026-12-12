@@ -111,12 +111,12 @@ func RemoteObjectExists(ctx context.Context, provider string, config map[string]
 	var cmd *exec.Cmd
 	switch provider {
 	case "gdrive":
-		cmd = exec.CommandContext(ctx, rclonePath(), "ls", "gdrive:"+remotePath)
+		cmd = exec.CommandContext(ctx, rclonePath(), "--config", os.DevNull, "ls", "gdrive:"+remotePath)
 		cmd.Env = append(os.Environ(), rcloneEnvGoogleDrive(
 			config["client_id"], config["client_secret"], config["token"], config["folder_id"])...)
 	case "r2":
 		endpoint := fmt.Sprintf("https://%s.r2.cloudflarestorage.com", config["account_id"])
-		cmd = exec.CommandContext(ctx, rclonePath(), "ls", fmt.Sprintf("r2:%s/%s", config["bucket"], remotePath))
+		cmd = exec.CommandContext(ctx, rclonePath(), "--config", os.DevNull, "ls", fmt.Sprintf("r2:%s/%s", config["bucket"], remotePath))
 		cmd.Env = append(os.Environ(), rcloneEnvR2(config["account_id"], config["access_key_id"], config["secret_access_key"], endpoint)...)
 	default:
 		return false
@@ -144,12 +144,12 @@ func DeleteRemoteObject(ctx context.Context, provider string, config map[string]
 	switch provider {
 	case "gdrive":
 		// --drive-use-trash=false bypasses Google Drive trash and permanently deletes the file immediately.
-		cmd = exec.CommandContext(ctx, rclonePath(), "deletefile", "gdrive:"+remotePath, "--drive-use-trash=false")
+		cmd = exec.CommandContext(ctx, rclonePath(), "--config", os.DevNull, "deletefile", "gdrive:"+remotePath, "--drive-use-trash=false")
 		cmd.Env = append(os.Environ(), rcloneEnvGoogleDrive(
 			config["client_id"], config["client_secret"], config["token"], config["folder_id"])...)
 	case "r2":
 		endpoint := fmt.Sprintf("https://%s.r2.cloudflarestorage.com", config["account_id"])
-		cmd = exec.CommandContext(ctx, rclonePath(), "deletefile", fmt.Sprintf("r2:%s/%s", config["bucket"], remotePath))
+		cmd = exec.CommandContext(ctx, rclonePath(), "--config", os.DevNull, "deletefile", fmt.Sprintf("r2:%s/%s", config["bucket"], remotePath))
 		cmd.Env = append(os.Environ(), rcloneEnvR2(config["account_id"], config["access_key_id"], config["secret_access_key"], endpoint)...)
 	default:
 		return fmt.Errorf("unsupported provider %q", provider)
@@ -377,18 +377,27 @@ func ExchangeGoogleDriveCode(ctx context.Context, clientID, clientSecret, code, 
 }
 
 func EnsureGoogleDriveFolder(ctx context.Context, token, folderName string) (string, error) {
+	fid, _, err := EnsureGoogleDriveFolderWithClient(ctx, "", "", token, folderName)
+	return fid, err
+}
+
+func EnsureGoogleDriveFolderWithClient(ctx context.Context, clientID, clientSecret, token, folderName string) (string, string, error) {
+	if clientID == "" {
+		clientID = RcloneDefaultGDriveClientID
+		clientSecret = RcloneDefaultGDriveClientSecret
+	}
 	var tokenData map[string]interface{}
 	if err := json.Unmarshal([]byte(token), &tokenData); err != nil {
-		return "", err
+		return "", token, err
 	}
 
 	accessToken, ok := tokenData["access_token"].(string)
 	if !ok {
-		return "", fmt.Errorf("invalid token format")
+		return "", token, fmt.Errorf("invalid token format")
 	}
 
-	if IsTokenExpired(token) {
-		if newToken, rerr := RefreshGoogleDriveToken(ctx, RcloneDefaultGDriveClientID, RcloneDefaultGDriveClientSecret, token); rerr == nil && newToken != "" {
+	if IsTokenExpired(token) && clientID != "" && clientSecret != "" {
+		if newToken, rerr := RefreshGoogleDriveToken(ctx, clientID, clientSecret, token); rerr == nil && newToken != "" {
 			token = newToken
 			var newTokenData map[string]interface{}
 			if json.Unmarshal([]byte(token), &newTokenData) == nil {
@@ -399,18 +408,18 @@ func EnsureGoogleDriveFolder(ctx context.Context, token, folderName string) (str
 		}
 	}
 
-	searchURL := "https://www.googleapis.com/drive/v3/files?q=" + url.QueryEscape(fmt.Sprintf("name='%s' and mimeType='application/vnd.google-apps.folder' and trashed=false", folderName))
+	searchURL := strings.TrimRight(googleDriveAPIBase, "/") + "/drive/v3/files?q=" + url.QueryEscape(fmt.Sprintf("name='%s' and mimeType='application/vnd.google-apps.folder' and trashed=false", folderName))
 
 	req, err := http.NewRequestWithContext(ctx, "GET", searchURL, nil)
 	if err != nil {
-		return "", err
+		return "", token, err
 	}
 	req.Header.Set("Authorization", "Bearer "+accessToken)
 
 	client := &http.Client{Timeout: 30 * time.Second}
 	resp, err := client.Do(req)
 	if err != nil {
-		return "", err
+		return "", token, err
 	}
 	defer resp.Body.Close()
 
@@ -424,11 +433,11 @@ func EnsureGoogleDriveFolder(ctx context.Context, token, folderName string) (str
 	}
 
 	if err := json.Unmarshal(body, &searchResult); err != nil {
-		return "", err
+		return "", token, err
 	}
 
 	if len(searchResult.Files) > 0 {
-		return searchResult.Files[0].ID, nil
+		return searchResult.Files[0].ID, token, nil
 	}
 
 	createData := map[string]interface{}{
@@ -437,16 +446,17 @@ func EnsureGoogleDriveFolder(ctx context.Context, token, folderName string) (str
 	}
 	createJSON, _ := json.Marshal(createData)
 
-	req, err = http.NewRequestWithContext(ctx, "POST", "https://www.googleapis.com/drive/v3/files", bytes.NewReader(createJSON))
+	createURL := strings.TrimRight(googleDriveAPIBase, "/") + "/drive/v3/files"
+	req, err = http.NewRequestWithContext(ctx, "POST", createURL, bytes.NewReader(createJSON))
 	if err != nil {
-		return "", err
+		return "", token, err
 	}
 	req.Header.Set("Authorization", "Bearer "+accessToken)
 	req.Header.Set("Content-Type", "application/json")
 
 	resp, err = client.Do(req)
 	if err != nil {
-		return "", err
+		return "", token, err
 	}
 	defer resp.Body.Close()
 
@@ -457,10 +467,10 @@ func EnsureGoogleDriveFolder(ctx context.Context, token, folderName string) (str
 	}
 
 	if err := json.Unmarshal(body, &createResult); err != nil {
-		return "", err
+		return "", token, err
 	}
 
-	return createResult.ID, nil
+	return createResult.ID, token, nil
 }
 
 // UploadToGoogleDrive uploads one file; onProgress receives redacted compact stderr snapshots during transfer (optional).
@@ -473,6 +483,7 @@ func UploadToGoogleDrive(ctx context.Context, clientID, clientSecret, token, fol
 	header := fmt.Sprintf("[upload] → gdrive:%s | %s local", remoteDir, humanBytes(fileInfo.Size()))
 
 	cmd := exec.CommandContext(ctx, rclonePath(),
+		"--config", os.DevNull,
 		"copy", localPath, fmt.Sprintf("gdrive:%s", remoteDir),
 		"--log-level", "INFO",
 		"--stats", "4s",
@@ -546,7 +557,7 @@ func DownloadFromGoogleDrive(ctx context.Context, clientID, clientSecret, token,
 	}
 
 	// remotePath is relative to RCLONE_CONFIG_GDRIVE_ROOT_FOLDER_ID (same layout as upload).
-	cmd := exec.CommandContext(ctx, rclonePath(), "copy", fmt.Sprintf("gdrive:%s", remotePath), outDir)
+	cmd := exec.CommandContext(ctx, rclonePath(), "--config", os.DevNull, "copy", fmt.Sprintf("gdrive:%s", remotePath), outDir)
 	cmd.Env = append(os.Environ(), rcloneEnvGoogleDrive(clientID, clientSecret, token, folderID)...)
 
 	var stderr bytes.Buffer
@@ -585,6 +596,7 @@ func UploadToCloudflareR2(ctx context.Context, accountID, accessKeyID, secretAcc
 	header := fmt.Sprintf("[upload] → r2:%s/%s | %s local", bucket, remoteDir, humanBytes(fileInfo.Size()))
 
 	cmd := exec.CommandContext(ctx, rclonePath(),
+		"--config", os.DevNull,
 		"copy", localPath, fmt.Sprintf("r2:%s/%s", bucket, remoteDir),
 		"--log-level", "INFO",
 		"--stats", "4s",
@@ -631,7 +643,7 @@ func DownloadFromCloudflareR2(ctx context.Context, accountID, accessKeyID, secre
 		return "", err
 	}
 
-	cmd := exec.CommandContext(ctx, rclonePath(), "copy", fmt.Sprintf("r2:%s/%s", bucket, remotePath), outDir)
+	cmd := exec.CommandContext(ctx, rclonePath(), "--config", os.DevNull, "copy", fmt.Sprintf("r2:%s/%s", bucket, remotePath), outDir)
 	cmd.Env = append(os.Environ(), rcloneEnvR2(accountID, accessKeyID, secretAccessKey, endpoint)...)
 
 	var stderr bytes.Buffer
@@ -744,6 +756,11 @@ func IsTokenExpired(tokenJSON string) bool {
 	return time.Until(expiry) < 60*time.Second
 }
 
+var (
+	googleDriveAPIBase  = "https://www.googleapis.com"
+	googleOAuth2APIBase = "https://oauth2.googleapis.com"
+)
+
 func GetGoogleDriveAboutInfo(ctx context.Context, clientID, clientSecret, token string) (*GoogleDriveAboutInfo, string, error) {
 	if clientID == "" {
 		clientID = RcloneDefaultGDriveClientID
@@ -780,7 +797,7 @@ func GetGoogleDriveAboutInfo(ctx context.Context, clientID, clientSecret, token 
 	}
 
 	doRequest := func(at string, fields string) (*GoogleDriveAboutInfo, int, []byte, error) {
-		req, err := http.NewRequestWithContext(ctx, "GET", "https://www.googleapis.com/drive/v3/about?fields="+fields, nil)
+		req, err := http.NewRequestWithContext(ctx, "GET", strings.TrimRight(googleDriveAPIBase, "/")+"/drive/v3/about?fields="+fields, nil)
 		if err != nil {
 			return nil, 0, nil, err
 		}
@@ -825,9 +842,17 @@ func GetGoogleDriveAboutInfo(ctx context.Context, clientID, clientSecret, token 
 		return info, token, nil
 	}
 
-	// 2. If 403 Rate Limit (quota exceeded on shared client) or other restriction,
-	// try lighter query with fields=user(displayName,emailAddress) which has lower quota cost.
+	// 2. Reject scope-insufficient 403s immediately so tokeninfo never masks missing Drive permission.
 	bodyStr := string(body)
+	if status == 403 && (strings.Contains(bodyStr, "insufficientPermissions") ||
+		strings.Contains(bodyStr, "ACCESS_TOKEN_SCOPE_INSUFFICIENT") ||
+		strings.Contains(bodyStr, "insufficientFilePermissions") ||
+		strings.Contains(bodyStr, "insufficient authentication scopes")) {
+		return nil, token, ErrDriveScopeMissing
+	}
+
+	// If 403 Rate Limit (quota exceeded on shared client) or other restriction,
+	// try lighter query with fields=user(displayName,emailAddress) which has lower quota cost.
 	isRateLimit := status == 403 && (strings.Contains(bodyStr, "RATE_LIMIT_EXCEEDED") ||
 		strings.Contains(bodyStr, "rateLimitExceeded") ||
 		strings.Contains(bodyStr, "Quota exceeded"))
@@ -840,24 +865,28 @@ func GetGoogleDriveAboutInfo(ctx context.Context, clientID, clientSecret, token 
 			return userInfo, token, nil
 		}
 
-		// Fallback: oauth2 tokeninfo endpoint
-		checkTokenValidity := func(at string) (*GoogleDriveAboutInfo, bool) {
-			req, err := http.NewRequestWithContext(ctx, "GET", "https://oauth2.googleapis.com/tokeninfo?access_token="+url.QueryEscape(at), nil)
+		// Fallback: oauth2 tokeninfo endpoint (requires full Drive scope if scope field is present)
+		checkTokenValidity := func(at string) (*GoogleDriveAboutInfo, bool, error) {
+			req, err := http.NewRequestWithContext(ctx, "GET", strings.TrimRight(googleOAuth2APIBase, "/")+"/tokeninfo?access_token="+url.QueryEscape(at), nil)
 			if err != nil {
-				return nil, false
+				return nil, false, nil
 			}
 			client := &http.Client{Timeout: 10 * time.Second}
 			resp, err := client.Do(req)
 			if err != nil {
-				return nil, false
+				return nil, false, nil
 			}
 			defer resp.Body.Close()
 			b, _ := io.ReadAll(resp.Body)
 			if resp.StatusCode == 200 {
 				var tInfo struct {
 					Email string `json:"email"`
+					Scope string `json:"scope"`
 				}
 				_ = json.Unmarshal(b, &tInfo)
+				if !hasFullDriveScope(tInfo.Scope) {
+					return nil, false, ErrDriveScopeMissing
+				}
 				email := tInfo.Email
 				if email == "" {
 					email = "Authorized"
@@ -867,12 +896,14 @@ func GetGoogleDriveAboutInfo(ctx context.Context, clientID, clientSecret, token 
 				res.User.EmailAddress = email
 				res.StorageQuota.Limit = "0"
 				res.StorageQuota.Usage = "0"
-				return res, true
+				return res, true, nil
 			}
-			return nil, false
+			return nil, false, nil
 		}
 
-		if fallbackInfo, valid := checkTokenValidity(accessToken); valid {
+		if fallbackInfo, valid, scopeErr := checkTokenValidity(accessToken); scopeErr != nil {
+			return nil, token, scopeErr
+		} else if valid {
 			return fallbackInfo, token, nil
 		}
 	}
@@ -901,7 +932,7 @@ func GetGoogleDriveFileLink(ctx context.Context, clientID, clientSecret, token, 
 		return "", fmt.Errorf("empty remote path")
 	}
 
-	cmd := exec.CommandContext(ctx, rclonePath(), "lsjson", "--stat", fmt.Sprintf("gdrive:%s", remotePath))
+	cmd := exec.CommandContext(ctx, rclonePath(), "--config", os.DevNull, "lsjson", "--stat", fmt.Sprintf("gdrive:%s", remotePath))
 	cmd.Env = append(os.Environ(), rcloneEnvGoogleDrive(clientID, clientSecret, token, folderID)...)
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
@@ -909,7 +940,7 @@ func GetGoogleDriveFileLink(ctx context.Context, clientID, clientSecret, token, 
 
 	if err := cmd.Run(); err != nil {
 		// Fallback without --stat
-		cmd = exec.CommandContext(ctx, rclonePath(), "lsjson", fmt.Sprintf("gdrive:%s", remotePath))
+		cmd = exec.CommandContext(ctx, rclonePath(), "--config", os.DevNull, "lsjson", fmt.Sprintf("gdrive:%s", remotePath))
 		cmd.Env = append(os.Environ(), rcloneEnvGoogleDrive(clientID, clientSecret, token, folderID)...)
 		stdout.Reset()
 		stderr.Reset()
@@ -956,6 +987,14 @@ func GetGoogleDriveFileLink(ctx context.Context, clientID, clientSecret, token, 
 }
 
 func SearchGoogleDriveFile(ctx context.Context, token, folderID, filePath string) (string, error) {
+	return SearchGoogleDriveFileWithClient(ctx, "", "", token, folderID, filePath)
+}
+
+func SearchGoogleDriveFileWithClient(ctx context.Context, clientID, clientSecret, token, folderID, filePath string) (string, error) {
+	if clientID == "" {
+		clientID = RcloneDefaultGDriveClientID
+		clientSecret = RcloneDefaultGDriveClientSecret
+	}
 	filename := filepath.Base(filePath)
 	if filename == "" || filename == "." {
 		return "", fmt.Errorf("invalid file path")
@@ -971,8 +1010,8 @@ func SearchGoogleDriveFile(ctx context.Context, token, folderID, filePath string
 		return "https://drive.google.com/drive/search?q=" + url.QueryEscape(filename), nil
 	}
 
-	if IsTokenExpired(token) {
-		if newToken, rerr := RefreshGoogleDriveToken(ctx, RcloneDefaultGDriveClientID, RcloneDefaultGDriveClientSecret, token); rerr == nil && newToken != "" {
+	if IsTokenExpired(token) && clientID != "" && clientSecret != "" {
+		if newToken, rerr := RefreshGoogleDriveToken(ctx, clientID, clientSecret, token); rerr == nil && newToken != "" {
 			token = newToken
 			var newTokenData map[string]interface{}
 			if json.Unmarshal([]byte(token), &newTokenData) == nil {
@@ -985,7 +1024,7 @@ func SearchGoogleDriveFile(ctx context.Context, token, folderID, filePath string
 
 	// Try direct Google Drive search query for the specific filename
 	query := fmt.Sprintf("name='%s' and trashed=false", filename)
-	searchURL := "https://www.googleapis.com/drive/v3/files?q=" + url.QueryEscape(query) + "&fields=files(id,name,webViewLink)"
+	searchURL := strings.TrimRight(googleDriveAPIBase, "/") + "/drive/v3/files?q=" + url.QueryEscape(query) + "&fields=files(id,name,webViewLink)"
 
 	req, err := http.NewRequestWithContext(ctx, "GET", searchURL, nil)
 	if err == nil {
@@ -1036,7 +1075,7 @@ func TestGoogleDrive(ctx context.Context, clientID, clientSecret, token string) 
 // TestCloudflareR2 verifies that the Cloudflare R2 bucket is accessible using rclone.
 func TestCloudflareR2(ctx context.Context, accountID, accessKeyID, secretAccessKey, bucket string) error {
 	endpoint := fmt.Sprintf("https://%s.r2.cloudflarestorage.com", accountID)
-	cmd := exec.CommandContext(ctx, rclonePath(), "lsd", fmt.Sprintf("r2:%s", bucket), "--timeout", "10s")
+	cmd := exec.CommandContext(ctx, rclonePath(), "--config", os.DevNull, "lsd", fmt.Sprintf("r2:%s", bucket), "--timeout", "10s")
 	cmd.Env = append(os.Environ(), rcloneEnvR2(accountID, accessKeyID, secretAccessKey, endpoint)...)
 	out, err := cmd.CombinedOutput()
 	if err != nil {

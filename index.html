@@ -30,6 +30,7 @@
       (function () {
         var p = location.pathname;
         if (p === '/login' || p === '/setup') return;
+        if ((p === '/' || p === '') && !/(?:^|;\s*)nd_logged_in=1(?:\s*;|$)/.test(document.cookie)) return;
         window.__ndBoot = fetch('/api/panel/bootstrap', {
           credentials: 'same-origin',
           headers: { Accept: 'application/json', 'X-Requested-With': 'XMLHttpRequest', 'X-NextDeploy-Client': 'spa' }

@@ -68,7 +68,11 @@ function StepRow({ step, labels }: { step: Step; labels?: Partial<StepLabels> })
         aria-expanded={canOpen ? open : undefined}
         disabled={!canOpen}
         onClick={() => setOpen((value) => !value)}
-        className={cn(lineClass, step.status === "running" && "animate-pulse")}
+        className={cn(
+          lineClass,
+          step.status === "running" && "animate-pulse",
+          step.status === "error" && "text-destructive/90 hover:text-destructive"
+        )}
       >
         <span className={cn("truncate text-[12.5px]", step.hint && "max-w-[70%] shrink-0")}>{step.label}</span>
         {step.hint && (
@@ -78,19 +82,17 @@ function StepRow({ step, labels }: { step: Step; labels?: Partial<StepLabels> })
         {canOpen && <ChevronRight className={cn("size-3.5 shrink-0 transition-transform", open && "rotate-90")} />}
       </button>
 
-      {open &&
-        (step.patch ? (
-          <DiffView patch={step.patch} />
-        ) : (
-          <div className="flex flex-col gap-1.5">
-            {step.detail && <OutputBlock label={step.detailLabel ?? words.detail} text={step.detail} />}
-            {step.error ? (
-              <OutputBlock label={words.error} text={step.error} tone="error" />
-            ) : (
-              step.output && <OutputBlock label={words.output} text={step.output} />
-            )}
-          </div>
-        ))}
+      {open && (
+        <div className="flex flex-col gap-1.5">
+          {step.patch && <DiffView patch={step.patch} />}
+          {!step.patch && step.detail && <OutputBlock label={step.detailLabel ?? words.detail} text={step.detail} />}
+          {step.error ? (
+            <OutputBlock label={words.error} text={step.error} tone="error" />
+          ) : (
+            !step.patch && step.output && <OutputBlock label={words.output} text={step.output} />
+          )}
+        </div>
+      )}
     </div>
   )
 }
@@ -138,16 +140,20 @@ function StepGroup({
   defaultOpen?: boolean
 }) {
   const running = steps.some((step) => step.status === "running")
+  const hasFailed = steps.some((step) => step.status === "error")
   const [open, setOpen] = React.useState(defaultOpen)
   const stats = totalStats(steps)
 
   if (steps.length === 1 && !running) return <StepRow step={steps[0]} labels={labels} />
 
+  const noun = steps.length === 1 ? "step" : "steps"
+
   return (
     <div data-slot="step-group" className="flex flex-col gap-1.5">
       <button type="button" aria-expanded={open} onClick={() => setOpen((value) => !value)} className={lineClass}>
+        {hasFailed && <span className="size-1.5 shrink-0 rounded-full bg-destructive" title="One or more steps failed" />}
         <span className="truncate text-[12.5px]">
-          {summary ?? (running ? `Running ${steps.length} steps` : `Ran ${steps.length} steps`)}
+          {summary ?? (running ? `Running ${steps.length} ${noun}` : `Ran ${steps.length} ${noun}`)}
         </span>
         {stats && <DiffStats {...stats} />}
         <ChevronRight className={cn("size-3.5 shrink-0 transition-transform", open && "rotate-90")} />

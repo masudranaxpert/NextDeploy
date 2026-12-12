@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"panel/internal/db"
@@ -106,6 +107,16 @@ func (p *Panel) PromoteSlot(c *fiber.Ctx) error {
 	ctx, cancel := context.WithTimeout(c.UserContext(), 2*time.Minute)
 	defer cancel()
 
+	v, _ := p.ComposeMu.LoadOrStore(appID, &sync.Mutex{})
+	mu := v.(*sync.Mutex)
+	mu.Lock()
+	defer mu.Unlock()
+	release, lerr := p.tryReserveAppLifecycle(appID, "Promote Slot")
+	if lerr != nil {
+		return c.Status(fiber.StatusConflict).JSON(fiber.Map{"ok": false, "status": "busy", "error": lerr.Error()})
+	}
+	defer release()
+
 	currentSlot := strings.TrimSpace(app.ActiveSlot)
 	if currentSlot == "" {
 		currentSlot = "blue"
@@ -140,7 +151,14 @@ func (p *Panel) PromoteSlot(c *fiber.Ctx) error {
 	dir := p.AppSourcePath(ctx, appID)
 	envFiles := p.ComposeEnvFiles(ctx, appID)
 
-	restorePrev := p.stopOtherSlotsForStateful(ctx, app, appID, targetSlot, currentSlot, dir, envFiles, hasDirectHostPort(bindings))
+	restorePrev, berr := p.stopOtherSlotsForStateful(ctx, app, appID, targetSlot, currentSlot, dir, envFiles, hasDirectHostPort(bindings))
+	if berr != nil {
+		restorePrev()
+		return c.Status(fiber.StatusInternalServerError).JSON(fiber.Map{
+			"ok":    false,
+			"error": fmt.Sprintf("failed to stop previous slot before promoting %s: %v", targetSlot, berr),
+		})
+	}
 	upRes := dockerx.ComposeUpNoBuild(ctx, dir, slotPaths, slotProject, nil, envFiles)
 	if !upRes.OK {
 		restorePrev()
@@ -217,6 +235,16 @@ func (p *Panel) RollbackDeployment(c *fiber.Ctx) error {
 	ctx, cancel := context.WithTimeout(c.UserContext(), 2*time.Minute)
 	defer cancel()
 
+	v, _ := p.ComposeMu.LoadOrStore(appID, &sync.Mutex{})
+	mu := v.(*sync.Mutex)
+	mu.Lock()
+	defer mu.Unlock()
+	release, lerr := p.tryReserveAppLifecycle(appID, "Rollback")
+	if lerr != nil {
+		return c.Status(fiber.StatusConflict).JSON(fiber.Map{"ok": false, "status": "busy", "error": lerr.Error()})
+	}
+	defer release()
+
 	targetSlot := strings.TrimSpace(dlog.Slot)
 	currentSlot := app.ActiveSlot
 
@@ -238,7 +266,14 @@ func (p *Panel) RollbackDeployment(c *fiber.Ctx) error {
 		envFiles := p.ComposeEnvFiles(ctx, appID)
 
 		// Apply compose up without re-building so existing slot image is preserved
-		restorePrev := p.stopOtherSlotsForStateful(ctx, app, appID, targetSlot, currentSlot, dir, envFiles, hasDirectHostPort(bindings))
+		restorePrev, berr := p.stopOtherSlotsForStateful(ctx, app, appID, targetSlot, currentSlot, dir, envFiles, hasDirectHostPort(bindings))
+		if berr != nil {
+			restorePrev()
+			return c.Status(fiber.StatusInternalServerError).JSON(fiber.Map{
+				"ok":    false,
+				"error": fmt.Sprintf("failed to stop previous slot before activating %s: %v", targetSlot, berr),
+			})
+		}
 		upRes := dockerx.ComposeUpNoBuild(ctx, dir, slotPaths, slotProject, nil, envFiles)
 		if !upRes.OK {
 			restorePrev()

@@ -256,7 +256,7 @@ func scanShieldNode(sc interface{ Scan(...any) error }, now time.Time) (ShieldNo
 }
 
 func (s *Store) ListShieldNodes(ctx context.Context) ([]ShieldNode, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT `+shieldNodeSelectCols+` FROM shield_nodes n ORDER BY n.id ASC`)
+	rows, err := s.reader().QueryContext(ctx, `SELECT `+shieldNodeSelectCols+` FROM shield_nodes n ORDER BY n.id ASC`)
 	if err != nil {
 		return nil, err
 	}
@@ -276,7 +276,7 @@ func (s *Store) ListShieldNodes(ctx context.Context) ([]ShieldNode, error) {
 
 func (s *Store) GetShieldNode(ctx context.Context, id int64) (*ShieldNode, error) {
 	now := time.Now().UTC()
-	n, err := scanShieldNode(s.db.QueryRowContext(ctx, `SELECT `+shieldNodeSelectCols+` FROM shield_nodes n WHERE n.id = ?`, id), now)
+	n, err := scanShieldNode(s.reader().QueryRowContext(ctx, `SELECT `+shieldNodeSelectCols+` FROM shield_nodes n WHERE n.id = ?`, id), now)
 	if err != nil {
 		return nil, err
 	}
@@ -317,7 +317,7 @@ func (s *Store) IsDeletedShieldToken(ctx context.Context, token string) (bool, e
 	if token == "" {
 		return false, nil
 	}
-	rows, err := s.db.QueryContext(ctx, `SELECT token, COALESCE(token_prev,''), token_prev_expires_at FROM deleted_shield_tokens`)
+	rows, err := s.reader().QueryContext(ctx, `SELECT token, COALESCE(token_prev,''), token_prev_expires_at FROM deleted_shield_tokens`)
 	if err != nil {
 		return false, err
 	}
@@ -483,7 +483,7 @@ func (s *Store) UpdateShieldNodeEdgeStatus(ctx context.Context, id int64, edgeVe
 }
 
 func (s *Store) ListShieldDomainStatuses(ctx context.Context, nodeID int64) ([]ShieldDomainStatus, error) {
-	rows, err := s.db.QueryContext(ctx, `
+	rows, err := s.reader().QueryContext(ctx, `
 		SELECT node_id, host, state, COALESCE(detail,''), cert_not_after, updated_at
 		FROM shield_domain_status WHERE node_id = ? ORDER BY host ASC
 	`, nodeID)
@@ -495,7 +495,7 @@ func (s *Store) ListShieldDomainStatuses(ctx context.Context, nodeID int64) ([]S
 }
 
 func (s *Store) ListAllShieldDomainStatuses(ctx context.Context) ([]ShieldDomainStatus, error) {
-	rows, err := s.db.QueryContext(ctx, `
+	rows, err := s.reader().QueryContext(ctx, `
 		SELECT node_id, host, state, COALESCE(detail,''), cert_not_after, updated_at
 		FROM shield_domain_status ORDER BY node_id ASC, host ASC
 	`)

@@ -5,7 +5,22 @@ interface ParsedLine extends LogEntry {
   hasExplicitTimestamp: boolean;
 }
 
-function parseLogLines(
+const LOG_LEVEL_TOKENS = new Set([
+  'info',
+  'warn',
+  'warning',
+  'error',
+  'err',
+  'debug',
+  'trace',
+  'fatal',
+  'panic',
+  'notice',
+  'critical',
+  'crit',
+]);
+
+export function parseLogLines(
   lines: string[],
   fallbackContainer: string,
   nextId: () => string
@@ -18,7 +33,9 @@ function parseLogLines(
     let logTime = nowIso;
     let hasExplicitTimestamp = false;
     let logMsg = rawLine;
-    const tsMatch = rawLine.match(/^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z?)\s+(.*)$/);
+    const tsMatch = rawLine.match(
+      /^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})?)\s+(.*)$/
+    );
     if (tsMatch) {
       logTime = tsMatch[1];
       logMsg = tsMatch[2];
@@ -31,7 +48,7 @@ function parseLogLines(
       logMsg = composeMatch[2];
     } else {
       const bracketMatch = logMsg.match(/^\[([a-zA-Z0-9_-]+)\]\s*(.*)$/);
-      if (bracketMatch) {
+      if (bracketMatch && !LOG_LEVEL_TOKENS.has(bracketMatch[1].toLowerCase())) {
         container = bracketMatch[1];
         logMsg = bracketMatch[2];
       }

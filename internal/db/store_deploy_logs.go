@@ -46,7 +46,7 @@ func (s *Store) ListDeployLogs(ctx context.Context, appID string, limit int) ([]
 	if limit <= 0 {
 		limit = 10
 	}
-	rows, err := s.db.QueryContext(ctx,
+	rows, err := s.reader().QueryContext(ctx,
 		`SELECT id, action, ok, output, created_at, COALESCE(slot,''), COALESCE(commit_sha,''), COALESCE(image_digest,''), COALESCE(env_snapshot,'') FROM deploy_logs WHERE app_id = ? ORDER BY created_at DESC, id DESC LIMIT ?`,
 		appID, limit)
 	if err != nil {
@@ -74,7 +74,7 @@ func (s *Store) GetDeployLog(ctx context.Context, appID string, logID int64) (De
 	var d DeployLog
 	var ok int
 	var created string
-	err := s.db.QueryRowContext(ctx,
+	err := s.reader().QueryRowContext(ctx,
 		`SELECT id, action, ok, output, created_at, COALESCE(slot,''), COALESCE(commit_sha,''), COALESCE(image_digest,''), COALESCE(env_snapshot,'') FROM deploy_logs WHERE id = ? AND app_id = ?`,
 		logID, appID).Scan(&d.ID, &d.Action, &ok, &d.Output, &created, &d.Slot, &d.CommitSHA, &d.ImageDigest, &d.EnvSnapshot)
 	if err != nil {

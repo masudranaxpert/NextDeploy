@@ -14,6 +14,10 @@ func TestParseAIFlags(t *testing.T) {
 	if err != nil || !purge || !yes {
 		t.Fatalf("disable flags: %v %v %v", purge, yes, err)
 	}
+	uv, uwait, err := parseAIEnableFlags([]string{"--version=latest"})
+	if err != nil || uv != "latest" || !uwait {
+		t.Fatalf("update flags: %q %v %v", uv, uwait, err)
+	}
 }
 
 func TestAIDisableNeedsYes(t *testing.T) {

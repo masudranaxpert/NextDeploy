@@ -143,11 +143,12 @@ export const MonitorView: React.FC<MonitorViewProps> = ({
     });
   }, [filteredMonitorApps, pinnedSet, sortBy, memScaleMB, cpuScalePct]);
 
+  const hasTelemetry = telemetry.length > 0;
   const latest = telemetry[telemetry.length - 1] || {
-    cpu: 23,
-    memory: 48,
-    netInMbps: 44,
-    netOutMbps: 33,
+    cpu: 0,
+    memory: 0,
+    netInMbps: 0,
+    netOutMbps: 0,
   };
 
   const anyChartVisible = showCpuChart || showMemChart || showNetChart;
@@ -284,7 +285,7 @@ export const MonitorView: React.FC<MonitorViewProps> = ({
                 <div className="flex items-center gap-2">
                   <span className="text-xs font-semibold text-zinc-300">CPU Load</span>
                   <span className="font-mono text-xs font-bold text-emerald-400">
-                    {latest.cpu}%
+                    {hasTelemetry ? `${latest.cpu}%` : '—'}
                   </span>
                 </div>
                 <button
@@ -313,7 +314,7 @@ export const MonitorView: React.FC<MonitorViewProps> = ({
                 <div className="flex items-center gap-2">
                   <span className="text-xs font-semibold text-zinc-300">Memory</span>
                   <span className="font-mono text-xs font-bold text-sky-400">
-                    {latest.memory}%
+                    {hasTelemetry ? `${latest.memory}%` : '—'}
                   </span>
                 </div>
                 <button
@@ -342,7 +343,7 @@ export const MonitorView: React.FC<MonitorViewProps> = ({
                 <div className="flex items-center gap-2">
                   <span className="text-xs font-semibold text-zinc-300">Network I/O</span>
                   <span className="font-mono text-xs font-bold text-orange-400">
-                    {latest.netInMbps} Mbps
+                    {hasTelemetry ? `${latest.netInMbps} Mbps` : '—'}
                   </span>
                 </div>
                 <button
@@ -443,7 +444,11 @@ export const MonitorView: React.FC<MonitorViewProps> = ({
               {sortedApps.length === 0 ? (
                 <tr>
                   <td colSpan={5} className="px-4 py-8 text-center text-xs text-zinc-500">
-                    No projects match &ldquo;{monitorSearch}&rdquo;
+                    {monitorSearch.trim()
+                      ? `No projects match "${monitorSearch.trim()}"`
+                      : monitorStatusFilter !== 'all'
+                        ? `No ${monitorStatusFilter} projects`
+                        : 'No projects deployed yet'}
                   </td>
                 </tr>
               ) : (

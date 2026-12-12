@@ -529,6 +529,7 @@ func renderCachedPanelsForEngine(paths edge.Paths, eng edge.Engine, cfg *edge.Co
 			CAStatus:    snap.Origin.CAStatus,
 			OriginsLink: ep.OriginsLink,
 			Routes:      routes,
+			Now:         now,
 		})
 		if err != nil {
 			return nil, nil, false, err

@@ -3,6 +3,7 @@ package handlers
 import (
 	"context"
 	"log"
+	"time"
 
 	"panel/internal/caddy"
 	"panel/internal/db"
@@ -35,8 +36,9 @@ func hasDirectHostPort(bindings []caddy.HostPortBinding) bool {
 // services or direct host-bound ports, so switching slots (promote, rollback) never runs
 // two copies on the same volume or collides on host ports. It returns a restore function
 // that starts currentSlot again if the switch fails; it is a no-op when nothing was stopped.
-func (p *Panel) stopOtherSlotsForStateful(ctx context.Context, app db.App, appID, targetSlot, currentSlot, dir string, envFiles []string, forceStop ...bool) func() {
-	mustStop := len(p.statefulServicesOf(ctx, app, appID)) > 0
+func (p *Panel) stopOtherSlotsForStateful(ctx context.Context, app db.App, appID, targetSlot, currentSlot, dir string, envFiles []string, forceStop ...bool) (func(), error) {
+	isStateful := len(p.statefulServicesOf(ctx, app, appID)) > 0
+	mustStop := isStateful
 	for _, f := range forceStop {
 		if f {
 			mustStop = true
@@ -44,8 +46,9 @@ func (p *Panel) stopOtherSlotsForStateful(ctx context.Context, app db.App, appID
 		}
 	}
 	if !mustStop {
-		return func() {}
+		return func() {}, nil
 	}
+	slotProject := p.SlotProjectName(app, appID, targetSlot)
 	for _, other := range []string{"blue", "green"} {
 		if other == targetSlot {
 			continue
@@ -55,15 +58,24 @@ func (p *Panel) stopOtherSlotsForStateful(ctx context.Context, app db.App, appID
 		_ = dockerx.ComposeDown(ctx, dir, paths, proj, nil, envFiles)
 		_ = dockerapi.RemoveContainersByComposeProject(ctx, proj)
 	}
-	if currentSlot == "" || currentSlot == targetSlot {
-		return func() {}
-	}
-	return func() {
-		_, _ = p.SyncAppSlotComposeCtx(ctx, appID, currentSlot, false)
-		proj := p.SlotProjectName(app, appID, currentSlot)
-		paths := p.EffectiveComposePathsForSlot(ctx, app, appID, currentSlot)
-		if res := dockerx.ComposeUpNoBuild(ctx, dir, paths, proj, nil, envFiles); !res.OK {
-			log.Printf("slot switch: could not restart slot %s of %s: %s", currentSlot, appID, res.Output)
+	p.StopOtherComposeStacks(ctx, app, appID, slotProject)
+
+	restore := func() {}
+	if currentSlot != "" && currentSlot != targetSlot {
+		restore = func() {
+			_, _ = p.SyncAppSlotComposeCtx(ctx, appID, currentSlot, false)
+			proj := p.SlotProjectName(app, appID, currentSlot)
+			paths := p.EffectiveComposePathsForSlot(ctx, app, appID, currentSlot)
+			if res := dockerx.ComposeUpNoBuild(ctx, dir, paths, proj, nil, envFiles); !res.OK {
+				log.Printf("slot switch: could not restart slot %s of %s: %s", currentSlot, appID, res.Output)
+			}
 		}
 	}
+
+	if isStateful {
+		if err := p.waitForOtherSlotsStopped(ctx, app, appID, targetSlot, slotProject, 10*time.Second); err != nil {
+			return restore, err
+		}
+	}
+	return restore, nil
 }

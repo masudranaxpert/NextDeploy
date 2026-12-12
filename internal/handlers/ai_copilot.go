@@ -48,6 +48,17 @@ func (p *Panel) CopilotStream(c *fiber.Ctx) error {
 		_, _ = fmt.Fprintf(w, ": connected\n\n")
 		_ = w.Flush()
 
+		// Immediately synchronize active turn, queue, and pending prompts on connect/reload
+		snap := agent.AgentEvent{
+			Type:      "snapshot",
+			Data:      p.Copilot.LiveSnapshot(),
+			Timestamp: time.Now().UnixMilli(),
+		}
+		if data, err := json.Marshal(snap); err == nil {
+			_, _ = fmt.Fprintf(w, "data: %s\n\n", data)
+			_ = w.Flush()
+		}
+
 		// Heartbeat ticker to keep SSE connection alive
 		ticker := time.NewTicker(15 * time.Second)
 		defer ticker.Stop()
@@ -155,16 +166,17 @@ func (p *Panel) CopilotAbort(c *fiber.Ctx) error {
 		})
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
 
-	if err := p.Copilot.Abort(ctx); err != nil {
+	res, err := p.Copilot.Abort(ctx)
+	if err != nil {
 		return c.Status(fiber.StatusInternalServerError).JSON(fiber.Map{
 			"error": err.Error(),
 		})
 	}
 
-	return c.JSON(fiber.Map{"status": "aborted"})
+	return c.JSON(fiber.Map{"status": "aborted", "restored": res})
 }
 
 // POST /api/v1/copilot/mode
@@ -635,7 +647,7 @@ func (p *Panel) CopilotStats(c *fiber.Ctx) error {
 	return c.JSON(st)
 }
 
-// POST /api/v1/copilot/queue {message, mode: steer|followUp}
+// POST /api/v1/copilot/queue {message, mode: steer|followUp, images?}
 func (p *Panel) CopilotQueue(c *fiber.Ctx) error {
 	if p.Copilot == nil {
 		return copilotUnavailable(c)
@@ -643,16 +655,109 @@ func (p *Panel) CopilotQueue(c *fiber.Ctx) error {
 	var req struct {
 		Message string `json:"message"`
 		Mode    string `json:"mode"`
+		Images  []struct {
+			Data     string `json:"data"`
+			MimeType string `json:"mimeType"`
+		} `json:"images"`
 	}
-	if err := c.BodyParser(&req); err != nil || strings.TrimSpace(req.Message) == "" || len(req.Message) > 256<<10 {
+	if err := c.BodyParser(&req); err != nil || (strings.TrimSpace(req.Message) == "" && len(req.Images) == 0) || len(req.Message) > 256<<10 {
 		return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": "Invalid message"})
+	}
+	var images []omprpc.ImageContent
+	total := 0
+	for _, im := range req.Images {
+		if !strings.HasPrefix(im.MimeType, "image/") || len(images) >= 8 {
+			return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": "Invalid image attachment"})
+		}
+		total += len(im.Data)
+		if total > 30<<20 {
+			return c.Status(fiber.StatusRequestEntityTooLarge).JSON(fiber.Map{"error": "Images are too large"})
+		}
+		images = append(images, omprpc.ImageContent{Data: im.Data, MimeType: im.MimeType})
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	if err := p.Copilot.QueueMessage(ctx, req.Message, req.Mode == "followUp"); err != nil {
+	if err := p.Copilot.QueueMessage(ctx, req.Message, images, req.Mode == "followUp"); err != nil {
 		return c.Status(fiber.StatusBadGateway).JSON(fiber.Map{"error": err.Error()})
 	}
 	return c.JSON(fiber.Map{"ok": true})
+}
+
+// POST /api/v1/copilot/queue/remove {message, queue: steering|followUp}
+func (p *Panel) CopilotQueueRemove(c *fiber.Ctx) error {
+	if p.Copilot == nil {
+		return copilotUnavailable(c)
+	}
+	var req struct {
+		Message string `json:"message"`
+		Queue   string `json:"queue"`
+	}
+	if err := c.BodyParser(&req); err != nil || req.Message == "" {
+		return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": "message is required"})
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	res, err := p.Copilot.RemoveQueuedMessage(ctx, req.Message, req.Queue)
+	if err != nil {
+		return c.Status(fiber.StatusBadGateway).JSON(fiber.Map{"error": err.Error()})
+	}
+	return c.JSON(res)
+}
+
+// POST /api/v1/copilot/queue/promote {message}
+func (p *Panel) CopilotQueuePromote(c *fiber.Ctx) error {
+	if p.Copilot == nil {
+		return copilotUnavailable(c)
+	}
+	var req struct {
+		Message string `json:"message"`
+	}
+	if err := c.BodyParser(&req); err != nil || req.Message == "" {
+		return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": "message is required"})
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	res, err := p.Copilot.PromoteQueuedMessage(ctx, req.Message)
+	if err != nil {
+		return c.Status(fiber.StatusBadGateway).JSON(fiber.Map{"error": err.Error()})
+	}
+	return c.JSON(res)
+}
+
+// POST /api/v1/copilot/queue/deliver
+func (p *Panel) CopilotQueueDeliver(c *fiber.Ctx) error {
+	if p.Copilot == nil {
+		return copilotUnavailable(c)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	res, err := p.Copilot.DeliverQueuedNow(ctx)
+	if err != nil {
+		return c.Status(fiber.StatusBadGateway).JSON(fiber.Map{"error": err.Error()})
+	}
+	return c.JSON(res)
+}
+
+// POST /api/v1/copilot/form {id, cancel?, data?}
+func (p *Panel) CopilotSubmitForm(c *fiber.Ctx) error {
+	if p.Copilot == nil {
+		return copilotUnavailable(c)
+	}
+	var req struct {
+		ID     string                     `json:"id"`
+		Cancel bool                       `json:"cancel"`
+		Data   map[string]json.RawMessage `json:"data"`
+	}
+	if err := c.BodyParser(&req); err != nil || req.ID == "" {
+		return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": "id is required"})
+	}
+	data := req.Data
+	if req.Cancel {
+		data = nil
+	} else if data == nil {
+		data = map[string]json.RawMessage{}
+	}
+	return c.JSON(fiber.Map{"ok": p.Copilot.SubmitForm(req.ID, data)})
 }
 
 // GET /api/v1/copilot/settings
@@ -783,6 +888,22 @@ func (p *Panel) CopilotDeleteSession(c *fiber.Ctx) error {
 	return c.JSON(fiber.Map{"ok": true})
 }
 
+// GET /api/v1/copilot/sessions/history?path=<sessionPath>
+func (p *Panel) CopilotSessionHistory(c *fiber.Ctx) error {
+	if p.Copilot == nil {
+		return copilotUnavailable(c)
+	}
+	path := strings.TrimSpace(c.Query("path"))
+	if path == "" {
+		return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": "path is required"})
+	}
+	msgs, err := p.Copilot.ReadSessionHistory(path)
+	if err != nil {
+		return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": err.Error()})
+	}
+	return c.JSON(fiber.Map{"path": path, "messages": msgs})
+}
+
 // GET /api/v1/copilot/history
 func (p *Panel) CopilotHistory(c *fiber.Ctx) error {
 	if p.Copilot == nil {
@@ -794,7 +915,13 @@ func (p *Panel) CopilotHistory(c *fiber.Ctx) error {
 	if err != nil {
 		return c.Status(fiber.StatusBadGateway).JSON(fiber.Map{"error": err.Error()})
 	}
-	return c.JSON(fiber.Map{"messages": msgs})
+	snap := p.Copilot.LiveSnapshot()
+	return c.JSON(fiber.Map{
+		"messages":          msgs,
+		"active":            snap.Active,
+		"activeSessionPath": snap.SessionPath,
+		"liveTurn":          snap,
+	})
 }
 
 // GET /api/v1/copilot/subagents

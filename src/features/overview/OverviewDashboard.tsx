@@ -4,6 +4,7 @@ import { ArrowUpRight, Check, Copy, GitBranch, Globe, Info, RefreshCw, Server, S
 import { NavigationSection, TelemetryPoint } from '../../types/nextdeploy';
 import { EvilAreaChart, StatusBadge } from '../../components/ui/Primitives';
 import { backendApi, getCachedShieldNodes } from '../../lib/backendApi';
+import { copyToClipboard } from '../../lib/clipboard';
 import { getServerPublicIp } from '../../lib/api/http';
 import { ShieldNode } from '../../types/shield';
 import { usePersistedState } from '../../lib/usePersistedState';
@@ -76,11 +77,13 @@ const OverviewDashboardComponent: React.FC<OverviewDashboardProps> = ({
 
   const handleCopy = (text: string, id: string) => {
     if (!text) return;
-    navigator.clipboard.writeText(text);
-    setCopiedId(id);
-    setTimeout(() => {
-      setCopiedId((curr) => (curr === id ? null : curr));
-    }, 2000);
+    void copyToClipboard(text).then((ok) => {
+      if (!ok) return;
+      setCopiedId(id);
+      setTimeout(() => {
+        setCopiedId((curr) => (curr === id ? null : curr));
+      }, 2000);
+    });
   };
 
   const memUsedGB = sys?.MemUsedGB != null ? sys.MemUsedGB.toFixed(1) : '0.0';

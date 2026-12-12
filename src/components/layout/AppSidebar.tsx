@@ -62,7 +62,7 @@ export const AppSidebar: React.FC<AppSidebarProps> = ({
                   NextDeploy
                 </span>
                 <span className="rounded bg-white/[0.06] px-1 py-0.2 font-mono text-[9px] text-zinc-400">
-                  v2.5
+                  v{typeof __APP_VERSION__ !== 'undefined' ? __APP_VERSION__ : '2.9.12'}
                 </span>
               </div>
             </div>

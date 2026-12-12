@@ -837,6 +837,9 @@ func RemoveContainersByComposeProject(ctx context.Context, projectID string) []s
 	var errs []string
 	for _, c := range list {
 		name := containerName(c)
+		if strings.EqualFold(c.State, "running") {
+			_ = cli.ContainerStop(ctx, c.ID, container.StopOptions{})
+		}
 		if err := cli.ContainerRemove(ctx, c.ID, types.ContainerRemoveOptions{Force: true, RemoveVolumes: false}); err != nil {
 			errs = append(errs, name+": "+err.Error())
 		}

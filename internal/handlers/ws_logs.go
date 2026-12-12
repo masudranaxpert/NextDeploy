@@ -275,7 +275,15 @@ func (p *Panel) AppLogsREST(c *fiber.Ctx) error {
 	since := strings.TrimSpace(c.Query("since"))
 
 	var logRef string
-	if container != "" && container != "all" {
+	if p.PHP != nil {
+		if site, serr := p.DB.GetPHPSite(chkCtx, app.ID); serr == nil {
+			if site.SiteType == phphosting.SiteTypeStatic {
+				return c.JSON(fiber.Map{"ok": true, "logs": []string{}})
+			}
+			logRef = p.PHP.RuntimeName(site)
+		}
+	}
+	if logRef == "" && container != "" && container != "all" {
 		if p.ContainerBelongsToApp(chkCtx, app.ID, container) {
 			logRef = container
 		}
@@ -283,6 +291,12 @@ func (p *Panel) AppLogsREST(c *fiber.Ctx) error {
 	if logRef == "" {
 		candidates := p.ComposeProjectCandidates(chkCtx, app, app.ID)
 		for _, proj := range candidates {
+			if container != "" && container != "all" {
+				if cid, rerr := dockerapi.ContainerIDForComposeService(chkCtx, proj, container); rerr == nil && cid != "" {
+					logRef = cid
+					break
+				}
+			}
 			if rows, rerr := dockerapi.ComposePS(chkCtx, proj); rerr == nil && len(rows) > 0 {
 				for _, r := range rows {
 					if container == "" || container == "all" || r.Service == container {
@@ -321,10 +335,17 @@ func (p *Panel) streamPHPErrorLogWS(c *fws.Conn, site db.PHPSite, tailStr string
 	if n < 10 {
 		n = 100
 	}
+	var writeMu sync.Mutex
+	writeText := func(b []byte) error {
+		writeMu.Lock()
+		defer writeMu.Unlock()
+		return c.WriteMessage(websocket.TextMessage, b)
+	}
+
 	path := filepath.Join(p.PHP.SitePath(site.AppID), "logs", "php-error.log")
 	initial := tailFile(path, n)
 	if initial != "" {
-		_ = c.WriteMessage(websocket.TextMessage, []byte(initial+"\n"))
+		_ = writeText([]byte(initial + "\n"))
 	}
 	if !follow {
 		_ = c.Close()
@@ -333,6 +354,17 @@ func (p *Panel) streamPHPErrorLogWS(c *fws.Conn, site db.PHPSite, tailStr string
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
+	defer c.Close()
+
+	// Drain control/close frames so client disconnect unblocks tailing promptly.
+	go func() {
+		defer cancel()
+		for {
+			if _, _, rerr := c.ReadMessage(); rerr != nil {
+				return
+			}
+		}
+	}()
 
 	var lastOffset int64
 	if fi, err := os.Stat(path); err == nil {
@@ -341,11 +373,20 @@ func (p *Panel) streamPHPErrorLogWS(c *fws.Conn, site db.PHPSite, tailStr string
 
 	ticker := time.NewTicker(500 * time.Millisecond)
 	defer ticker.Stop()
+	pingTicker := time.NewTicker(30 * time.Second)
+	defer pingTicker.Stop()
 
 	for {
 		select {
 		case <-ctx.Done():
 			return
+		case <-pingTicker.C:
+			writeMu.Lock()
+			perr := c.WriteControl(websocket.PingMessage, nil, time.Now().Add(5*time.Second))
+			writeMu.Unlock()
+			if perr != nil {
+				return
+			}
 		case <-ticker.C:
 			fi, err := os.Stat(path)
 			if err != nil {
@@ -363,7 +404,7 @@ func (p *Panel) streamPHPErrorLogWS(c *fws.Conn, site db.PHPSite, tailStr string
 					f.Close()
 					if nRead > 0 && (rerr == nil || rerr == io.EOF) {
 						lastOffset += int64(nRead)
-						if err := c.WriteMessage(websocket.TextMessage, diffBytes[:nRead]); err != nil {
+						if err := writeText(diffBytes[:nRead]); err != nil {
 							return
 						}
 					}

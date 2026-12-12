@@ -14,42 +14,66 @@ const toPathB64Param = (path = ''): string => {
   }
 };
 
+export function clearEarlyBootstrap(): void {
+  if (typeof window === 'undefined') return;
+  (window as unknown as { __ndBoot?: Promise<Response | null> | null }).__ndBoot = null;
+}
+
 export const appsAndDockerApi = {
   // Bootstrap & Auth
   // The first call reuses the request index.html started before the scripts finished loading.
-  bootstrap: async () => {
+  bootstrap: async (opts?: { bypassEarly?: boolean }) => {
     const w = window as unknown as { __ndBoot?: Promise<Response | null> | null };
+    if (opts?.bypassEarly) {
+      w.__ndBoot = null;
+      return requestJson<BootstrapData>('/api/panel/bootstrap');
+    }
     const early = w.__ndBoot;
     w.__ndBoot = null;
     if (early) {
       try {
         const res = await early;
-        if (res) return await resultFromResponse<BootstrapData>(res);
+        if (res) return await resultFromResponse<BootstrapData>(res, { suppressUnauthorizedEvent: true });
       } catch {
         // fall through to a normal request
       }
     }
     return requestJson<BootstrapData>('/api/panel/bootstrap');
   },
-  setup: (username: string, password: string, confirm: string) =>
-    requestJson<{ ok: boolean; error?: string }>('/setup', {
+  setup: async (username: string, password: string, confirm: string) => {
+    clearEarlyBootstrap();
+    const res = await requestJson<{ ok: boolean; error?: string }>('/setup', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ username, password, confirm }),
-    }),
-  login: (username: string, password: string, next = '/overview') =>
-    requestJson<{ ok: boolean; error?: string }>('/login', {
+    });
+    if (res.ok) clearEarlyBootstrap();
+    return res;
+  },
+  login: async (username: string, password: string, next = '/overview') => {
+    clearEarlyBootstrap();
+    const res = await requestJson<{ ok: boolean; error?: string }>('/login', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ username, password, next }),
-    }),
-  setupAdmin: (username: string, password: string, confirm: string) =>
-    requestJson('/setup', {
+    });
+    if (res.ok) clearEarlyBootstrap();
+    return res;
+  },
+  setupAdmin: async (username: string, password: string, confirm: string) => {
+    clearEarlyBootstrap();
+    const res = await requestJson('/setup', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ username, password, confirm }),
-    }),
-  logout: () => requestJson('/logout', { method: 'POST' }),
+    });
+    if (res.ok) clearEarlyBootstrap();
+    return res;
+  },
+  logout: () => {
+    clearEarlyBootstrap();
+    return requestJson('/logout', { method: 'POST' });
+  },
 
   // Apps & Compose Lifecycle
   createApp: async (

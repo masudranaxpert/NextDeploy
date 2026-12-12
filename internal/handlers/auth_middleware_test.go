@@ -70,7 +70,7 @@ func TestServeSPAEtagAnd304(t *testing.T) {
 	app := fiber.New()
 	app.Get("/", p.ServeSPA)
 
-	// First request: should return 200 with Cache-Control: no-cache and ETag
+	// First request: should return 200 with strict no-store Cache-Control and ETag
 	req := httptest.NewRequest(http.MethodGet, "/", nil)
 	resp, err := app.Test(req)
 	if err != nil {
@@ -80,8 +80,11 @@ func TestServeSPAEtagAnd304(t *testing.T) {
 		t.Fatalf("expected status 200, got %d", resp.StatusCode)
 	}
 	cc := resp.Header.Get("Cache-Control")
-	if cc != "no-cache" {
-		t.Fatalf("expected Cache-Control no-cache, got %q", cc)
+	if cc != "no-store, no-cache, must-revalidate, max-age=0" {
+		t.Fatalf("expected strict no-store Cache-Control, got %q", cc)
+	}
+	if resp.Header.Get("CDN-Cache-Control") != "no-store" || resp.Header.Get("Pragma") != "no-cache" {
+		t.Fatalf("expected CDN-Cache-Control=no-store and Pragma=no-cache, got %q / %q", resp.Header.Get("CDN-Cache-Control"), resp.Header.Get("Pragma"))
 	}
 	etag := resp.Header.Get("ETag")
 	if etag == "" || len(etag) != 16 { // W/" + 12 hex chars + "

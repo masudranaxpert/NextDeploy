@@ -133,6 +133,16 @@ func main() {
 	// Serve Vite hashed static assets from embedded web/dist
 	if assetsFS, err := fs.Sub(distFS, "assets"); err == nil {
 		app.Use("/assets", func(c *fiber.Ctx) error {
+			rel := strings.TrimPrefix(c.Path(), "/assets/")
+			if rel == "" || rel == c.Path() || strings.Contains(rel, "..") {
+				c.Set("Cache-Control", "no-store, no-cache, must-revalidate, max-age=0")
+				return c.Status(fiber.StatusNotFound).SendString("Not found")
+			}
+			fi, statErr := fs.Stat(assetsFS, rel)
+			if statErr != nil || fi.IsDir() {
+				c.Set("Cache-Control", "no-store, no-cache, must-revalidate, max-age=0")
+				return c.Status(fiber.StatusNotFound).SendString("Not found")
+			}
 			c.Set("Cache-Control", "public, max-age=31536000, immutable")
 			return c.Next()
 		})
@@ -343,9 +353,10 @@ func main() {
 
 	// Requests per site over the last hour (Traffic page). Users see only their own sites.
 	app.Get("/api/v1/traffic", p.APIAuthMiddleware, p.TrafficSummary)
-	// Optional AI plugin: install / remove the omp engine.
+	// Optional AI plugin: install / update / remove the omp engine.
 	app.Get("/api/v1/ai/plugin", p.APIAuthMiddleware, p.RequireAdminMiddleware, p.AIPluginStatus)
 	app.Post("/api/v1/ai/plugin/enable", p.APIAuthMiddleware, p.RequireAdminMiddleware, p.AIPluginEnable)
+	app.Post("/api/v1/ai/plugin/update", p.APIAuthMiddleware, p.RequireAdminMiddleware, p.AIPluginUpdate)
 	app.Post("/api/v1/ai/plugin/disable", p.APIAuthMiddleware, p.RequireAdminMiddleware, p.AIPluginDisable)
 	app.Post("/api/v1/ai/plugin/clean-antigravity", p.APIAuthMiddleware, p.RequireAdminMiddleware, p.AIPluginCleanAntigravity)
 	// AI Copilot (omp RPC headless harness)
@@ -373,11 +384,15 @@ func main() {
 	app.Post("/api/v1/copilot/compact", p.APIAuthMiddleware, p.RequireAdminMiddleware, p.RequireAIMiddleware, p.CopilotCompact)
 	app.Get("/api/v1/copilot/stats", p.APIAuthMiddleware, p.RequireAdminMiddleware, p.RequireAIMiddleware, p.CopilotStats)
 	app.Post("/api/v1/copilot/queue", p.APIAuthMiddleware, p.RequireAdminMiddleware, p.RequireAIMiddleware, p.CopilotQueue)
+	app.Post("/api/v1/copilot/queue/remove", p.APIAuthMiddleware, p.RequireAdminMiddleware, p.RequireAIMiddleware, p.CopilotQueueRemove)
+	app.Post("/api/v1/copilot/queue/promote", p.APIAuthMiddleware, p.RequireAdminMiddleware, p.RequireAIMiddleware, p.CopilotQueuePromote)
+	app.Post("/api/v1/copilot/queue/deliver", p.APIAuthMiddleware, p.RequireAdminMiddleware, p.RequireAIMiddleware, p.CopilotQueueDeliver)
 	app.Get("/api/v1/copilot/settings", p.APIAuthMiddleware, p.RequireAdminMiddleware, p.RequireAIMiddleware, p.CopilotGetSettings)
 	app.Post("/api/v1/copilot/settings", p.APIAuthMiddleware, p.RequireAdminMiddleware, p.RequireAIMiddleware, p.CopilotSetSettings)
 	app.Get("/api/v1/copilot/accounts", p.APIAuthMiddleware, p.RequireAdminMiddleware, p.RequireAIMiddleware, p.CopilotGetAccounts)
 	app.Get("/api/v1/copilot/files", p.APIAuthMiddleware, p.RequireAdminMiddleware, p.RequireAIMiddleware, p.CopilotFiles)
 	app.Get("/api/v1/copilot/sessions", p.APIAuthMiddleware, p.RequireAdminMiddleware, p.RequireAIMiddleware, p.CopilotListSessions)
+	app.Get("/api/v1/copilot/sessions/history", p.APIAuthMiddleware, p.RequireAdminMiddleware, p.RequireAIMiddleware, p.CopilotSessionHistory)
 	app.Post("/api/v1/copilot/sessions/open", p.APIAuthMiddleware, p.RequireAdminMiddleware, p.RequireAIMiddleware, p.CopilotOpenSession)
 	app.Delete("/api/v1/copilot/sessions", p.APIAuthMiddleware, p.RequireAdminMiddleware, p.RequireAIMiddleware, p.CopilotDeleteSession)
 	app.Get("/api/v1/copilot/history", p.APIAuthMiddleware, p.RequireAdminMiddleware, p.RequireAIMiddleware, p.CopilotHistory)
@@ -385,6 +400,7 @@ func main() {
 	app.Post("/api/v1/copilot/subagents/cancel", p.APIAuthMiddleware, p.RequireAdminMiddleware, p.RequireAIMiddleware, p.CopilotCancelSubagent)
 	app.Post("/api/v1/copilot/upload", p.APIAuthMiddleware, p.RequireAdminMiddleware, p.RequireAIMiddleware, p.CopilotUpload)
 	app.Post("/api/v1/copilot/answers", p.APIAuthMiddleware, p.RequireAdminMiddleware, p.RequireAIMiddleware, p.CopilotAnswers)
+	app.Post("/api/v1/copilot/form", p.APIAuthMiddleware, p.RequireAdminMiddleware, p.RequireAIMiddleware, p.CopilotSubmitForm)
 	app.Post("/api/v1/copilot/fork", p.APIAuthMiddleware, p.RequireAdminMiddleware, p.RequireAIMiddleware, p.CopilotFork)
 	app.Post("/api/v1/copilot/handoff", p.APIAuthMiddleware, p.RequireAdminMiddleware, p.RequireAIMiddleware, p.CopilotHandoff)
 	app.Get("/api/v1/copilot/export", p.APIAuthMiddleware, p.RequireAdminMiddleware, p.RequireAIMiddleware, p.CopilotExport)
@@ -734,9 +750,9 @@ func main() {
 	app.Post("/apps/:id/backup/schedule/:scheduleid/toggle", p.AppBackupScheduleToggle)
 	app.Post("/apps/:id/backup/schedule/:scheduleid/delete", p.AppBackupScheduleDelete)
 
-	// SPA Fallback: for any unhandled GET request that is not an API route, serve the SPA
+	// SPA Fallback: for any unhandled GET request that is not an API or asset route, serve the SPA
 	app.Use(func(c *fiber.Ctx) error {
-		if c.Method() == fiber.MethodGet && !strings.HasPrefix(c.Path(), "/api/") {
+		if c.Method() == fiber.MethodGet && !strings.HasPrefix(c.Path(), "/api/") && !strings.HasPrefix(c.Path(), "/assets/") {
 			return p.ServeSPA(c)
 		}
 		return c.Status(fiber.StatusNotFound).JSON(fiber.Map{"error": "Not found"})

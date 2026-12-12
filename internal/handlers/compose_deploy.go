@@ -10,6 +10,7 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"panel/internal/dockerapi"
@@ -163,6 +164,16 @@ func (p *Panel) DeleteApp(c *fiber.Ctx) error {
 
 // DeleteAppResources cleans up all docker containers, images, volumes, workspace, and DB record for an app.
 func (p *Panel) DeleteAppResources(ctx context.Context, id string) error {
+	v, _ := p.ComposeMu.LoadOrStore(id, &sync.Mutex{})
+	mu := v.(*sync.Mutex)
+	mu.Lock()
+	defer mu.Unlock()
+	release, lerr := p.tryReserveAppLifecycle(id, "Delete")
+	if lerr != nil {
+		return lerr
+	}
+	defer release()
+
 	app, err := p.DB.GetApp(ctx, id)
 	if err != nil {
 		return fmt.Errorf("app not found: %w", err)

@@ -1,6 +1,6 @@
 import { OwnerContext } from './components/ui/OwnerBadge';
 import React, { Suspense, useEffect, useMemo, useRef, useState } from 'react';
-import { lazyRetry } from './lib/lazyRetry';
+import { lazyRetry, reloadForNewVersion } from './lib/lazyRetry';
 import { runWithViewTransition } from './lib/viewTransition';
 import { normalizeCpuPct } from './lib/resourceUtils';
 import {
@@ -35,7 +35,8 @@ import {
   TelemetryPoint,
 } from './types/nextdeploy';
 import { NextDeployLogoMark } from './components/ui/BrandIcons';
-import { backendApi, formatWildcardDomain, getServerPublicIp, setServerPublicIp, setCachedShieldNodes, setPanelId } from './lib/backendApi';
+import { backendApi, clearEarlyBootstrap, formatWildcardDomain, getServerPublicIp, setServerPublicIp, setCachedShieldNodes, setPanelId } from './lib/backendApi';
+import type { ProxyBootstrapInfo } from './lib/api/http';
 import { copyToClipboard } from './lib/clipboard';
 import { dataSync } from './lib/dataSync';
 import { PageSkeleton, DashboardSkeleton } from './components/skeletons/PageSkeletons';
@@ -247,6 +248,7 @@ export default function App() {
   const [syncedRepos, setSyncedRepos] = useState<SyncedGitRepository[]>([]);
   const [backupDestinations, setBackupDestinations] = useState<BackupDestination[]>([]);
   const [currentUser, setCurrentUser] = useState<{ id: number; username: string; role: string } | null>(null);
+  const isAdminUser = currentUser?.role === 'admin';
   const [phpEnabled, setPhpEnabled] = useState(false);
   // Optional AI assistant: the menu entry, shortcut and page exist only while it is on.
   const [aiEnabled, setAiEnabled] = useState(false);
@@ -263,7 +265,7 @@ export default function App() {
   }, [currentUser, activeNav, selectedAppId]);
   const [cgroupInfo, setCgroupInfo] = useState<{ mode?: string; supported?: boolean }>({ mode: 'systemd', supported: true });
   const [dockerVersion, setDockerVersion] = useState('');
-  const [caddyInfo, setCaddyInfo] = useState<{ up: boolean; status: string; config?: Record<string, string> } | null>(null);
+  const [caddyInfo, setCaddyInfo] = useState<ProxyBootstrapInfo | null>(null);
 
   const handleLogout = async () => {
     clearLoggedInCookie();
@@ -846,17 +848,27 @@ export default function App() {
     return () => window.removeEventListener('nd:unauthorized', onUnauthorized);
   }, []);
 
-  // Tell the user when the panel was updated while this tab was open.
+  // Tell the user when the panel was updated while this tab was open, and recover stale cached HTML immediately.
   useEffect(() => {
-    if (isBootstrapping || authMode) return;
     let baseline = '';
     let stopped = false;
+    const currentEntry = (() => {
+      if (typeof document === 'undefined') return '';
+      const el = document.querySelector('script[type="module"][src*="/assets/index-"]');
+      const src = el?.getAttribute('src') || '';
+      const m = /\/assets\/(index-[^/?#]+\.js)/.exec(src);
+      return m ? m[1] : '';
+    })();
     const check = async () => {
       try {
         const r = await fetch('/api/panel/version', { cache: 'no-store' });
         if (!r.ok) return;
-        const { build } = (await r.json()) as { build?: string };
+        const { build, entry } = (await r.json()) as { build?: string; entry?: string };
         if (!build || stopped) return;
+        if (entry && currentEntry && entry !== currentEntry) {
+          if (reloadForNewVersion(true)) return;
+        }
+        if (isBootstrapping || authMode) return;
         if (!baseline) baseline = build;
         else if (build !== baseline) {
           toast.message('NextDeploy was updated', {
@@ -886,6 +898,7 @@ export default function App() {
     if (isBootstrapping || authMode) return;
     const isLiveNav = activeNav === 'overview' || activeNav === 'containers' || activeNav === 'monitor';
     if (isLiveNav) {
+      if (!isAdminUser) return;
       // Live views only need the ultra-lightweight metrics (<2KB) — bypass heavy full-bootstrap
       backendApi
         .metricsHistory()
@@ -902,11 +915,11 @@ export default function App() {
         (data) => applyBootstrapData(data)
       );
     }
-  }, [activeNav, selectedAppId, isBootstrapping, authMode, applyBootstrapData, applyLiveMetrics]);
+  }, [activeNav, selectedAppId, isBootstrapping, authMode, isAdminUser, applyBootstrapData, applyLiveMetrics]);
 
   // Live Telemetry & Metrics Polling (adaptive: 4s active -> 15s idle -> pause on 10m inactivity)
   useEffect(() => {
-    if (isBootstrapping || authMode) return;
+    if (isBootstrapping || authMode || !isAdminUser) return;
     const isLiveNav = activeNav === 'overview' || activeNav === 'containers' || activeNav === 'monitor';
     if (!isLiveNav) return;
 
@@ -989,7 +1002,7 @@ export default function App() {
       window.removeEventListener('keydown', onUserActivity);
       window.removeEventListener('touchstart', onUserActivity);
     };
-  }, [activeNav, isBootstrapping, authMode, applyLiveMetrics]);
+  }, [activeNav, isBootstrapping, authMode, isAdminUser, applyLiveMetrics]);
 
   // Window Focus revalidation (guarded by 30s focus cooldown)
   useEffect(() => {
@@ -1023,7 +1036,7 @@ export default function App() {
   // it keeps failing, shown as an error: it must never put a signed-in user on the login page.
   const loadBootstrap = React.useCallback(
     async (attempt = 0, gen = ++bootGenRef.current): Promise<void> => {
-      const res = await backendApi.bootstrap();
+      const res = await backendApi.bootstrap({ bypassEarly: justLoggedInRef.current });
       if (gen !== bootGenRef.current) return;
       if (res.status === 401 || res.data?.needs_setup) {
         clearLoggedInCookie();
@@ -1164,7 +1177,6 @@ export default function App() {
   );
   const selectedApp = apps.find((a) => a.id === selectedAppId) || null;
 
-  const isAdminUser = currentUser?.role === 'admin';
   useEffect(() => {
     isAdminRef.current = isAdminUser;
   }, [isAdminUser]);
@@ -1172,6 +1184,21 @@ export default function App() {
     aiEnabledRef.current = aiEnabled;
   }, [aiEnabled]);
   const aiPageActive = activeNav === 'nextdeploy-ai' && aiEnabled;
+
+  useEffect(() => {
+    if (!isAdminUser || activeNav !== 'nextdeploy-ai' || !aiInstalling) return;
+    let mounted = true;
+    const t = window.setInterval(async () => {
+      const r = await backendApi.aiPluginStatus();
+      if (!mounted || !r.ok || !r.data?.plugin) return;
+      setAiEnabled(Boolean(r.data.plugin.enabled));
+      setAiInstalling(Boolean(r.data.plugin.installing));
+    }, 2000);
+    return () => {
+      mounted = false;
+      window.clearInterval(t);
+    };
+  }, [isAdminUser, activeNav, aiInstalling]);
 
   const ownerCtxValue = useMemo(
     () => ({ viewerId: currentUser ? Number(currentUser.id) : 0, isAdmin: isAdminUser }),
@@ -1207,6 +1234,7 @@ export default function App() {
           <AuthView
             mode={authMode}
             onSuccess={() => {
+              clearEarlyBootstrap();
               OverviewDashboard.preload?.();
               justLoggedInRef.current = true;
               runWithViewTransition(() => {
@@ -1247,7 +1275,13 @@ export default function App() {
 
   return (
     <OwnerContext.Provider value={ownerCtxValue}>
-    <div className="min-h-screen bg-[#09090b] text-zinc-100 flex selection:bg-orange-500/30">
+    <div
+      className={
+        aiPageActive
+          ? "h-dvh overflow-hidden bg-[#09090b] text-zinc-100 flex selection:bg-orange-500/30"
+          : "min-h-screen bg-[#09090b] text-zinc-100 flex selection:bg-orange-500/30"
+      }
+    >
       <Toaster
         position="bottom-right"
         theme="dark"
@@ -1274,8 +1308,12 @@ export default function App() {
       />
 
       {/* shadcn Sidebar-Inset Floating Main Canvas */}
-      <div className="flex min-w-0 flex-1 flex-col lg:py-2 lg:pr-2">
-        <div className="relative flex min-h-full flex-1 flex-col overflow-hidden lg:rounded-lg lg:border lg:border-white/[0.07] bg-[#0c0c0f] shadow-[0_0_0_1px_rgba(255,255,255,0.02),0_24px_60px_rgba(0,0,0,0.65)]">
+      <div className={`flex min-w-0 flex-1 flex-col lg:py-2 lg:pr-2 ${aiPageActive ? 'h-dvh overflow-hidden' : ''}`}>
+        <div
+          className={`relative flex flex-1 flex-col overflow-hidden lg:rounded-lg lg:border lg:border-white/[0.07] bg-[#0c0c0f] shadow-[0_0_0_1px_rgba(255,255,255,0.02),0_24px_60px_rgba(0,0,0,0.65)] ${
+            aiPageActive ? 'min-h-0' : 'min-h-full'
+          }`}
+        >
           {/* Subtle Top Ambient Ember Glow */}
           <div className="pointer-events-none absolute inset-x-0 top-0 h-44 bg-[radial-gradient(ellipse_60%_50%_at_50%_-15%,rgba(249,115,22,0.07),transparent)]" />
 
@@ -1295,7 +1333,7 @@ export default function App() {
           <main
             className={
               aiPageActive
-                ? "relative w-full flex-1 p-0 h-[calc(100vh-3.5rem)] max-w-none overflow-hidden"
+                ? "relative flex w-full min-h-0 flex-1 flex-col overflow-hidden p-0 max-w-none"
                 : "relative mx-auto w-full max-w-[1680px] 2xl:max-w-[1960px] flex-1 px-4 sm:px-6 lg:px-8 xl:px-10 pt-4 pb-24 sm:pt-6 lg:pt-7"
             }
           >
@@ -1304,6 +1342,7 @@ export default function App() {
               <PageSkeleton nav={selectedApp ? 'workspace' : activeNav} />
             ) : selectedApp ? (
               <AppWorkspace
+                key={selectedApp.id}
                 app={selectedApp}
                 onBack={() => navigateTo(selectedApp.php ? 'php-sites' : 'apps')}
                 onNavigateToBackup={() => navigateTo('backup')}
@@ -1373,12 +1412,12 @@ export default function App() {
                 quota={myQuota}
                 services={[
                   { name: 'docker', ver: dockerVersion ? `v${dockerVersion}` : '', meta: `${containersCount} containers`, ok: !!dockerVersion },
-                  { name: 'caddy-proxy', ver: '', meta: caddyInfo?.up ? 'serving' : caddyInfo?.status || 'not reachable', ok: !!caddyInfo?.up },
+                  { name: caddyInfo?.engine ? `${caddyInfo.engine}-proxy` : 'reverse-proxy', ver: '', meta: caddyInfo?.up ? 'serving' : caddyInfo?.status || 'not reachable', ok: !!caddyInfo?.up },
                 ]}
-                onRefresh={async () => {
+                onRefresh={isAdminUser ? async () => {
                   const r = await backendApi.metricsHistory();
                   if (r?.ok && r?.data) applyLiveMetrics(r.data);
-                }}
+                } : undefined}
                 onSelectApp={(id) => navigateTo('apps', id)}
                 onSelectNav={(nav) => navigateTo(nav)}
               />
@@ -1543,6 +1582,7 @@ export default function App() {
             ) : activeNav === 'proxy' ? (
               <CaddyProxyView
                 apps={apps}
+                dockerVolumes={volumes.map((v) => v.name)}
                 caddyInfo={caddyInfo}
                 onRefreshCaddy={async () => {
                   const res = await backendApi.bootstrap();
@@ -1573,9 +1613,14 @@ export default function App() {
                     setMigrationBundles(mapMigrateExports(r.data.migrate_exports));
                   }
                 }}
-                onDeleteBundle={(id) => {
-                  void backendApi.migrateExportDelete(id);
+                onDeleteBundle={async (id) => {
+                  const res = await backendApi.migrateExportDelete(id);
+                  if (!res.ok) {
+                    toast.error(res.error || 'Failed to delete migration bundle');
+                    return;
+                  }
                   setMigrationBundles((prev) => prev.filter((b) => b.id !== id));
+                  toast.success('Deleted migration bundle');
                 }}
               />
             ) : activeNav === 'cli-sessions' ? (
@@ -1613,15 +1658,20 @@ export default function App() {
                   void copyToClipboard(fullToken);
                   toast.success(`Created CLI token for ${label} (copied)`);
                 }}
-                onRevokeCliSession={(session) => {
+                onRevokeCliSession={async (session) => {
                   const targetTokenId = session.tokenId || session.id;
-                  void backendApi.deleteCliSession(targetTokenId);
+                  const res = await backendApi.deleteCliSession(targetTokenId);
+                  if (!res.ok) {
+                    toast.error(res.error || 'Failed to revoke CLI token');
+                    return;
+                  }
                   setCliSessions((prev) => prev.filter((s) => s.id !== session.id));
                   toast.success('Revoked CLI token');
                 }}
               />
             ) : activeNav === 'users' ? (
               <UsersAndSettingsView
+                key="users"
                 mode="users"
                 host={hostCaps}
                 users={users}
@@ -1632,6 +1682,7 @@ export default function App() {
               />
             ) : activeNav === 'audit-logs' ? (
               <UsersAndSettingsView
+                key="audit-logs"
                 mode="audit-logs"
                 users={users}
                 auditLogs={auditLogs}
@@ -1640,6 +1691,7 @@ export default function App() {
               />
             ) : isAdminUser && activeNav === 'settings' ? (
               <UsersAndSettingsView
+                key="settings"
                 mode="settings"
                 host={hostCaps}
                 users={users}
@@ -1663,7 +1715,7 @@ export default function App() {
                 quota={myQuota}
                 services={[
                   { name: 'docker', ver: dockerVersion ? `v${dockerVersion}` : '', meta: `${containersCount} containers`, ok: !!dockerVersion },
-                  { name: 'caddy-proxy', ver: '', meta: caddyInfo?.up ? 'serving' : caddyInfo?.status || 'not reachable', ok: !!caddyInfo?.up },
+                  { name: caddyInfo?.engine ? `${caddyInfo.engine}-proxy` : 'reverse-proxy', ver: '', meta: caddyInfo?.up ? 'serving' : caddyInfo?.status || 'not reachable', ok: !!caddyInfo?.up },
                 ]}
                 onSelectApp={(id) => navigateTo('apps', id)}
                 onSelectNav={(nav) => navigateTo(nav)}

@@ -353,9 +353,13 @@ func (e *FerronEngine) RenderPanel(in RenderPanelInput) (string, error) {
 	}
 	sort.Strings(endpoints)
 
-	now := time.Now().UTC()
-	if e.nowFn != nil {
-		now = e.nowFn()
+	now := in.Now
+	if now.IsZero() {
+		if e.nowFn != nil {
+			now = e.nowFn()
+		} else {
+			now = time.Now().UTC()
+		}
 	}
 	pemPath := filepath.ToSlash(filepath.Join(originsLink, in.PanelID+".pem"))
 	caMissing := in.CAStatus != CAStatusOK

@@ -15,10 +15,14 @@ import type {
   WorkDir,
   EngineSettings,
   UiPrompt,
+  FormPrompt,
   AgentTodo,
   Subagent,
   AskPrompt,
   SessionStats,
+  QueueState,
+  RestoredQueuedMessage,
+  LiveTurnSnapshot,
 } from './types';
 
 interface ServerSession {
@@ -28,6 +32,47 @@ interface ServerSession {
   title: string;
   updatedAt: number;
   current: boolean;
+}
+
+const EMPTY_QUEUE: QueueState = { steering: [], followUp: [], liveSteered: 0 };
+
+function normalizeQueue(raw?: Partial<QueueState> | null): QueueState {
+  if (!raw) return EMPTY_QUEUE;
+  return {
+    steering: Array.isArray(raw.steering) ? raw.steering : [],
+    followUp: Array.isArray(raw.followUp) ? raw.followUp : [],
+    liveSteered: typeof raw.liveSteered === 'number' ? raw.liveSteered : 0,
+  };
+}
+
+function mapServerMessages(list: Array<Record<string, any>>): CopilotMessage[] {
+  return (list || []).map((m) => ({
+    id: m.id,
+    role: m.role,
+    kind: m.kind,
+    attached: m.attached,
+    images: m.images,
+    content: m.content || '',
+    thinking: m.thinking || undefined,
+    timestamp: m.timestamp || Date.now(),
+    toolCalls: (m.toolCalls || []).map((t: any) => ({
+      id: t.id,
+      name: t.name,
+      args: t.args,
+      intent: t.intent || undefined,
+      result: t.details
+        ? { content: [{ type: 'text', text: t.result || '' }], details: t.details }
+        : t.result,
+      status:
+        t.status === 'failed'
+          ? 'failed'
+          : t.status === 'running'
+            ? 'running'
+            : 'completed',
+      startedAt: m.timestamp || Date.now(),
+      endedAt: t.status === 'running' ? undefined : m.timestamp || Date.now(),
+    })),
+  })) as CopilotMessage[];
 }
 
 export function formatCopilotError(raw: string): { text: string; isQuota: boolean } {
@@ -67,6 +112,7 @@ export function useCopilot() {
   // the UI only mirrors them.
   const [sessions, setSessions] = useState<ChatSession[]>([]);
   const [activeSessionId, setActiveSessionId] = useState<string>('');
+  const [viewingSessionId, setViewingSessionId] = useState<string>('');
   const [messages, setMessages] = useState<CopilotMessage[]>([]);
 
   // Models, Thinking, Context & Providers
@@ -92,10 +138,14 @@ export function useCopilot() {
   });
   const [notice, setNotice] = useState<{ level: string; text: string; isQuota?: boolean } | null>(null);
   const [uiPrompt, setUiPrompt] = useState<UiPrompt | null>(null);
+  const [formPrompt, setFormPrompt] = useState<FormPrompt | null>(null);
   const [todos, setTodos] = useState<AgentTodo[]>([]);
   const [subagents, setSubagents] = useState<Subagent[]>([]);
   const [stats, setStats] = useState<SessionStats | null>(null);
   const [askPrompt, setAskPrompt] = useState<AskPrompt | null>(null);
+  const [queue, setQueue] = useState<QueueState>(EMPTY_QUEUE);
+  const [busyMode, setBusyMode] = useState<'steer' | 'followUp'>('steer');
+  const [turnStartedAt, setTurnStartedAt] = useState<number | null>(null);
 
   const activeModel = models.find((m) => m.id === activeModelId) || models[0] || null;
 
@@ -112,6 +162,40 @@ export function useCopilot() {
   const lastAssistantMsgIdRef = useRef<string | null>(null);
   const silentCommandRef = useRef(false); // next slash-command output is a notice, not a chat message
   const thinkingStartRef = useRef<number | null>(null);
+  const activeSessionIdRef = useRef<string>('');
+  const viewingSessionIdRef = useRef<string>('');
+  const isProcessingRef = useRef<boolean>(false);
+  const hasOpenedOnceRef = useRef<boolean>(false);
+
+  const syncActiveSession = useCallback((path: string, alsoView = false) => {
+    if (!path) return;
+    const prevActive = activeSessionIdRef.current;
+    activeSessionIdRef.current = path;
+    setActiveSessionId(path);
+    if (alsoView || !viewingSessionIdRef.current || viewingSessionIdRef.current === prevActive) {
+      viewingSessionIdRef.current = path;
+      setViewingSessionId(path);
+    }
+  }, []);
+
+  const syncProcessing = useCallback((next: boolean) => {
+    isProcessingRef.current = next;
+    setIsProcessing(next);
+  }, []);
+
+  const isViewingOtherWhileBusy =
+    isProcessing &&
+    Boolean(viewingSessionId) &&
+    Boolean(activeSessionId) &&
+    viewingSessionId !== activeSessionId;
+
+  const isViewingActive = useCallback(() => {
+    return (
+      !viewingSessionIdRef.current ||
+      !activeSessionIdRef.current ||
+      viewingSessionIdRef.current === activeSessionIdRef.current
+    );
+  }, []);
 
   const refreshSessions = useCallback(async () => {
     const res = await requestJson<{ sessions: ServerSession[] }>('/api/v1/copilot/sessions');
@@ -127,45 +211,99 @@ export function useCopilot() {
         messageCount: 0,
       }))
     );
-    setActiveSessionId(list.find((x) => x.current)?.path || '');
-  }, []);
+    const cur = list.find((x) => x.current)?.path || '';
+    if (cur) syncActiveSession(cur, false);
+  }, [syncActiveSession]);
 
   const loadHistory = useCallback(async () => {
-    const res = await requestJson<{ messages: Array<Record<string, any>> }>('/api/v1/copilot/history');
+    const res = await requestJson<{
+      messages: Array<Record<string, any>>;
+      active?: boolean;
+      activeSessionPath?: string;
+      liveTurn?: LiveTurnSnapshot;
+    }>('/api/v1/copilot/history');
     if (!res.ok || !res.data) return;
-    setMessages(
-      (res.data.messages || []).map((m) => ({
-        id: m.id,
-        role: m.role,
-        kind: m.kind,
-        attached: m.attached,
-        images: m.images,
-        content: m.content || '',
-        thinking: m.thinking || undefined,
-        timestamp: m.timestamp || Date.now(),
-        toolCalls: (m.toolCalls || []).map((t: any) => ({
-          id: t.id,
-          name: t.name,
-          args: t.args,
-          result: t.details ? { content: [{ type: 'text', text: t.result || '' }], details: t.details } : t.result,
-          status: t.status === 'failed' ? 'failed' : 'completed',
-          startedAt: m.timestamp || Date.now(),
-          endedAt: m.timestamp || Date.now(),
-        })),
-      })) as CopilotMessage[]
-    );
-  }, []);
+
+    if (res.data.activeSessionPath) {
+      syncActiveSession(res.data.activeSessionPath, false);
+    }
+
+    const snap = res.data.liveTurn;
+    if (snap) {
+      setQueue(normalizeQueue(snap.queue));
+      if (snap.pendingInput) setUiPrompt(snap.pendingInput);
+      if (snap.pendingAsk) setAskPrompt(snap.pendingAsk);
+      if (snap.pendingForm) setFormPrompt(snap.pendingForm);
+    }
+
+    const turnActive = Boolean(res.data.active ?? snap?.active);
+    if (turnActive) {
+      syncProcessing(true);
+      setTurnStartedAt((prev) => prev || snap?.startedAt || Date.now());
+    }
+
+    if (!isViewingActive()) return;
+
+    const mapped = mapServerMessages(res.data.messages || []);
+    if (turnActive) {
+      for (let i = mapped.length - 1; i >= 0; i--) {
+        if (mapped[i].role === 'assistant') {
+          mapped[i] = {
+            ...mapped[i],
+            isStreaming: true,
+            approval: snap?.pendingApproval || mapped[i].approval,
+          };
+          activeMessageIdRef.current = mapped[i].id;
+          lastAssistantMsgIdRef.current = mapped[i].id;
+          break;
+        }
+      }
+    } else {
+      activeMessageIdRef.current = null;
+      setTurnStartedAt(null);
+      syncProcessing(false);
+    }
+    setMessages(mapped);
+  }, [isViewingActive, syncActiveSession, syncProcessing]);
 
   const resetView = useCallback(async () => {
     setTodos([]);
     setSubagents([]);
+    setQueue(EMPTY_QUEUE);
+    setAskPrompt(null);
+    setUiPrompt(null);
+    setFormPrompt(null);
+    setTurnStartedAt(null);
     activeMessageIdRef.current = null;
-    setIsProcessing(false);
+    thinkingStartRef.current = null;
+    syncProcessing(false);
     await Promise.all([loadHistory(), refreshSessions()]);
-  }, [loadHistory, refreshSessions]);
+  }, [loadHistory, refreshSessions, syncProcessing]);
 
   const switchSession = useCallback(
     async (path: string) => {
+      if (!path) return;
+      if (path === activeSessionIdRef.current) {
+        viewingSessionIdRef.current = path;
+        setViewingSessionId(path);
+        await loadHistory();
+        return;
+      }
+
+      if (isProcessingRef.current) {
+        viewingSessionIdRef.current = path;
+        setViewingSessionId(path);
+        const res = await requestJson<{ path: string; messages: Array<Record<string, any>> }>(
+          `/api/v1/copilot/sessions/history?path=${encodeURIComponent(path)}`
+        );
+        if (!res.ok || !res.data) {
+          setNotice({ level: 'error', text: res.error || 'Could not preview conversation' });
+          return;
+        }
+        setMessages(mapServerMessages(res.data.messages || []));
+        return;
+      }
+
       const res = await requestJson('/api/v1/copilot/sessions/open', {
         method: 'POST',
         body: JSON.stringify({ path }),
@@ -174,17 +312,34 @@ export function useCopilot() {
         setNotice({ level: 'error', text: res.error || 'Could not open conversation' });
         return;
       }
+      syncActiveSession(path, true);
       await resetView();
     },
-    [resetView]
+    [loadHistory, resetView, syncActiveSession]
   );
 
+  const jumpToRunningSession = useCallback(async () => {
+    const runningPath = activeSessionIdRef.current;
+    if (!runningPath) return;
+    viewingSessionIdRef.current = runningPath;
+    setViewingSessionId(runningPath);
+    await loadHistory();
+  }, [loadHistory]);
+
   const createNewChat = useCallback(async () => {
+    if (isProcessingRef.current) {
+      setNotice({ level: 'warning', text: 'Stop the current turn before starting a new conversation.' });
+      return;
+    }
     const res = await requestJson('/api/v1/copilot/session/new', { method: 'POST' });
     if (!res.ok) {
       setNotice({ level: 'error', text: res.error || 'Could not start a new conversation' });
       return;
     }
+    activeSessionIdRef.current = '';
+    viewingSessionIdRef.current = '';
+    setActiveSessionId('');
+    setViewingSessionId('');
     await resetView();
   }, [resetView]);
 
@@ -198,76 +353,80 @@ export function useCopilot() {
         setNotice({ level: 'error', text: res.error || 'Could not delete conversation' });
         return;
       }
-      await resetView();
+      if (path === activeSessionIdRef.current || path === viewingSessionIdRef.current) {
+        await resetView();
+      } else {
+        await refreshSessions();
+      }
     },
-    [resetView]
+    [refreshSessions, resetView]
   );
 
-  // Fetch status, models, and providers
+  // Fetch status, models, commands, workdir, settings, and providers in parallel
   const refreshEngine = useCallback(async () => {
-    const statusRes = await requestJson<CopilotStatus>('/api/v1/copilot/status');
+    const [statusRes, modelsRes, cmdRes, wdRes, setRes, provRes] = await Promise.all([
+      requestJson<CopilotStatus>('/api/v1/copilot/status'),
+      requestJson<{
+        active: string;
+        thinkingLevel?: ThinkingLevel;
+        availableThinkingLevels?: string[];
+        contextUsage?: { tokens: number; contextWindow: number; percent: number };
+        models: AIModel[];
+      }>('/api/v1/copilot/models'),
+      requestJson<{ commands: SlashCommand[] }>('/api/v1/copilot/commands'),
+      requestJson<WorkDir>('/api/v1/copilot/workdir'),
+      requestJson<EngineSettings>('/api/v1/copilot/settings'),
+      requestJson<ProvidersConfig>('/api/v1/copilot/providers'),
+    ]);
+
     if (statusRes.ok && statusRes.data) {
       setStatus(statusRes.data);
       setConnectionError(null);
+      syncProcessing(Boolean(statusRes.data.active));
+      if (statusRes.data.activeSessionPath) {
+        syncActiveSession(statusRes.data.activeSessionPath, false);
+      }
+      if (statusRes.data.queue) {
+        setQueue(normalizeQueue(statusRes.data.queue));
+      }
       if (statusRes.data.needsLogin) {
-        setNotice({
-          level: 'warning',
-          text: 'No model provider is signed in yet. Open Provider Settings to log in or add an API key.',
-        });
+        setNotice((prev) =>
+          prev || {
+            level: 'warning',
+            text: 'No model provider is signed in yet. Open Provider Settings to log in or add an API key.',
+          }
+        );
       }
     } else {
       setConnectionError(statusRes.error || 'Engine offline');
     }
 
-    const modelsRes = await requestJson<{
-      active: string;
-      thinkingLevel?: ThinkingLevel;
-      availableThinkingLevels?: string[];
-      contextUsage?: { tokens: number; contextWindow: number; percent: number };
-      models: AIModel[];
-    }>('/api/v1/copilot/models');
     if (modelsRes.ok && modelsRes.data) {
-      if (modelsRes.data.models) {
-        setModels(modelsRes.data.models);
-      }
-      if (modelsRes.data.active) {
-        setActiveModelId(modelsRes.data.active);
-      }
+      if (modelsRes.data.models) setModels(modelsRes.data.models);
+      if (modelsRes.data.active) setActiveModelId(modelsRes.data.active);
       if (modelsRes.data.availableThinkingLevels) {
         setAvailableThinkingLevels(modelsRes.data.availableThinkingLevels);
       }
-      if (modelsRes.data.thinkingLevel) {
-        setThinkingLevelState(modelsRes.data.thinkingLevel);
-      }
-      if (modelsRes.data.contextUsage) {
-        setContextUsage(modelsRes.data.contextUsage);
-      }
+      if (modelsRes.data.thinkingLevel) setThinkingLevelState(modelsRes.data.thinkingLevel);
+      if (modelsRes.data.contextUsage) setContextUsage(modelsRes.data.contextUsage);
     }
 
-    const cmdRes = await requestJson<{
-      commands: SlashCommand[];
-    }>('/api/v1/copilot/commands');
-    if (cmdRes.ok && cmdRes.data?.commands) {
-      setSlashCommands(cmdRes.data.commands);
-    }
-
-    const wdRes = await requestJson<WorkDir>('/api/v1/copilot/workdir');
+    if (cmdRes.ok && cmdRes.data?.commands) setSlashCommands(cmdRes.data.commands);
     if (wdRes.ok && wdRes.data) setWorkDirState(wdRes.data);
-    const setRes = await requestJson<EngineSettings>('/api/v1/copilot/settings');
     if (setRes.ok && setRes.data) setEngineSettings(setRes.data);
 
-    const provRes = await requestJson<ProvidersConfig>('/api/v1/copilot/providers');
     if (provRes.ok && provRes.data) {
       setProviders(provRes.data);
       if (provRes.data.loginProviders) {
         setLoginProviders(provRes.data.loginProviders);
       }
     }
-  }, []);
+  }, [syncActiveSession, syncProcessing]);
 
   // Select Model
   const selectModel = useCallback(
     async (provider: string, modelId: string) => {
+      const prevModelId = activeModelId;
       setActiveModelId(modelId);
       const res = await requestJson<{
         ok: boolean;
@@ -276,25 +435,36 @@ export function useCopilot() {
         method: 'POST',
         body: JSON.stringify({ provider, modelId }),
       });
-      if (res.ok && res.data?.availableThinkingLevels) {
+      if (!res.ok) {
+        setActiveModelId(prevModelId);
+        setNotice({ level: 'error', text: res.error || 'Could not switch model' });
+        return;
+      }
+      if (res.data?.availableThinkingLevels) {
         setAvailableThinkingLevels(res.data.availableThinkingLevels);
       }
       await refreshEngine();
     },
-    [refreshEngine]
+    [activeModelId, refreshEngine]
   );
 
   // Set Thinking Level
   const setThinkingLevel = useCallback(
     async (level: ThinkingLevel) => {
+      const prevLevel = thinkingLevel;
       setThinkingLevelState(level);
-      await requestJson('/api/v1/copilot/thinking', {
+      const res = await requestJson('/api/v1/copilot/thinking', {
         method: 'POST',
         body: JSON.stringify({ level }),
       });
+      if (!res.ok) {
+        setThinkingLevelState(prevLevel);
+        setNotice({ level: 'error', text: res.error || 'Could not update thinking effort' });
+        return;
+      }
       await refreshEngine();
     },
-    [refreshEngine]
+    [refreshEngine, thinkingLevel]
   );
 
   // Start OAuth Login for provider
@@ -317,9 +487,7 @@ export function useCopilot() {
         body: JSON.stringify({ id, value }),
       });
       if (res.ok) {
-        setOauthPrompt((prev) =>
-          prev ? { id: '', instructions: 'Continuing sign-in…' } : null
-        );
+        setOauthPrompt((prev) => (prev ? { id: '', instructions: 'Continuing sign-in…' } : null));
         await refreshEngine();
       }
       return !!res.ok;
@@ -332,7 +500,7 @@ export function useCopilot() {
     async (keys: Record<string, string>) => {
       const payload: Record<string, string> = {};
       for (const [k, v] of Object.entries(keys)) {
-        if (typeof v === 'string' && v.trim() !== '') payload[k] = v.trim();
+        if (typeof v === 'string') payload[k] = v.trim();
       }
       if (Object.keys(payload).length === 0) return true;
       const res = await requestJson('/api/v1/copilot/providers', {
@@ -341,6 +509,8 @@ export function useCopilot() {
       });
       if (res.ok) {
         await refreshEngine();
+      } else {
+        setNotice({ level: 'error', text: res.error || 'Could not save provider settings' });
       }
       return !!res.ok;
     },
@@ -349,14 +519,77 @@ export function useCopilot() {
 
   // SSE event streaming
   useEffect(() => {
-    refreshEngine();
+    void refreshEngine();
     void loadHistory();
     void refreshSessions();
     void requestJson<{ subagents: Subagent[] }>('/api/v1/copilot/subagents').then((r) => {
-      if (r.ok && r.data) setSubagents(r.data.subagents || []);
+      if (r.ok && r.data?.subagents) {
+        setSubagents(
+          r.data.subagents.map((s) => {
+            const running = s.status === 'started' || s.status === 'running';
+            const startedAt =
+              typeof s.startedAt === 'number' && Number.isFinite(s.startedAt)
+                ? s.startedAt
+                : typeof s.lastUpdate === 'number' && Number.isFinite(s.lastUpdate)
+                  ? s.lastUpdate
+                  : Date.now();
+            return {
+              ...s,
+              startedAt,
+              endedAt: running ? undefined : s.endedAt || s.lastUpdate || startedAt,
+            };
+          })
+        );
+      }
     });
 
     const eventSource = new EventSource('/api/v1/copilot/stream');
+
+    const updateActiveAssistant = (updater: (msg: CopilotMessage) => CopilotMessage) => {
+      syncProcessing(true);
+      setTurnStartedAt((prev) => prev || Date.now());
+      if (!isViewingActive()) return;
+      setMessages((prev) => {
+        const targetId = activeMessageIdRef.current;
+        if (targetId) {
+          const idx = prev.findIndex((m) => m.id === targetId);
+          if (idx >= 0) {
+            const copy = [...prev];
+            copy[idx] = updater(copy[idx]);
+            return copy;
+          }
+        }
+        const last = prev[prev.length - 1];
+        if (last && last.role === 'assistant' && last.isStreaming) {
+          activeMessageIdRef.current = last.id;
+          lastAssistantMsgIdRef.current = last.id;
+          const copy = [...prev];
+          copy[copy.length - 1] = updater(last);
+          return copy;
+        }
+        const nextId = targetId || `a_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+        activeMessageIdRef.current = nextId;
+        lastAssistantMsgIdRef.current = nextId;
+        return [
+          ...prev,
+          updater({
+            id: nextId,
+            role: 'assistant',
+            content: '',
+            timestamp: Date.now(),
+            isStreaming: true,
+          }),
+        ];
+      });
+    };
+
+    eventSource.onopen = () => {
+      if (hasOpenedOnceRef.current) {
+        void refreshEngine();
+        void refreshSessions();
+      }
+      hasOpenedOnceRef.current = true;
+    };
 
     eventSource.onmessage = (event) => {
       try {
@@ -364,30 +597,111 @@ export function useCopilot() {
         const ev = JSON.parse(event.data);
 
         switch (ev.type) {
+          case 'snapshot': {
+            const snap = (ev.data || {}) as LiveTurnSnapshot;
+            if (snap.sessionPath) syncActiveSession(snap.sessionPath, false);
+            setQueue(normalizeQueue(snap.queue));
+            setUiPrompt(snap.pendingInput || null);
+            setAskPrompt(snap.pendingAsk || null);
+            setFormPrompt(snap.pendingForm || null);
+
+            if (snap.active) {
+              syncProcessing(true);
+              setTurnStartedAt((prev) => prev || snap.startedAt || Date.now());
+              if (isViewingActive()) {
+                void loadHistory();
+              }
+            } else {
+              syncProcessing(false);
+              setTurnStartedAt(null);
+              activeMessageIdRef.current = null;
+              if (isViewingActive()) {
+                setMessages((prev) =>
+                  prev.some((m) => m.isStreaming)
+                    ? prev.map((m) => (m.isStreaming ? { ...m, isStreaming: false } : m))
+                    : prev
+                );
+              }
+            }
+            break;
+          }
+
+          case 'queue_update': {
+            setQueue(normalizeQueue(ev.data));
+            break;
+          }
+
+          case 'user_message': {
+            if (!isViewingActive()) break;
+            thinkingStartRef.current = null;
+            activeMessageIdRef.current = null;
+            const userText = String(ev.delta || '');
+            const ts = ev.data?.timestamp || ev.timestamp || Date.now();
+            setMessages((prev) => {
+              const cleaned = prev.map((m) => (m.isStreaming ? { ...m, isStreaming: false } : m));
+              const last = cleaned[cleaned.length - 1];
+              if (last && last.role === 'user' && last.content.trim() === userText.trim()) {
+                return cleaned;
+              }
+              return [
+                ...cleaned,
+                {
+                  id: ev.messageId || `u_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+                  role: 'user',
+                  content: userText,
+                  images: ev.data?.images,
+                  timestamp: ts,
+                },
+              ];
+            });
+            break;
+          }
+
+          case 'assistant_start': {
+            syncProcessing(true);
+            setTurnStartedAt((prev) => prev || Date.now());
+            if (!isViewingActive()) break;
+            thinkingStartRef.current = null;
+            const targetId =
+              ev.messageId || `a_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+            activeMessageIdRef.current = targetId;
+            lastAssistantMsgIdRef.current = targetId;
+            setMessages((prev) => {
+              const last = prev[prev.length - 1];
+              if (last && last.role === 'assistant') {
+                if (last.isStreaming) {
+                  activeMessageIdRef.current = last.id;
+                  lastAssistantMsgIdRef.current = last.id;
+                  return prev;
+                }
+              }
+              return [
+                ...prev,
+                {
+                  id: targetId,
+                  role: 'assistant',
+                  content: '',
+                  timestamp: ev.timestamp || Date.now(),
+                  isStreaming: true,
+                },
+              ];
+            });
+            break;
+          }
+
           case 'text_delta': {
             const delta = ev.delta || '';
-            const msgId = activeMessageIdRef.current;
-            if (!msgId) break;
-
-            setMessages((prev) =>
-              prev.map((msg) =>
-                msg.id === msgId
-                  ? {
-                      ...msg,
-                      content: (msg.content || '') + delta,
-                      isStreaming: true,
-                    }
-                  : msg
-              )
-            );
+            thinkingStartRef.current = null;
+            updateActiveAssistant((msg) => ({
+              ...msg,
+              content: (msg.content || '') + delta,
+              isStreaming: true,
+            }));
             break;
           }
 
           case 'thinking_delta': {
             const delta = ev.delta || '';
-            const msgId = activeMessageIdRef.current;
-            if (!msgId) break;
-
             if (!thinkingStartRef.current) {
               thinkingStartRef.current = Date.now();
             }
@@ -395,25 +709,18 @@ export function useCopilot() {
               1,
               Math.round((Date.now() - thinkingStartRef.current) / 1000)
             );
-
-            setMessages((prev) =>
-              prev.map((msg) =>
-                msg.id === msgId
-                  ? {
-                      ...msg,
-                      thinking: (msg.thinking || '') + delta,
-                      thinkingDurationSec: durationSec,
-                      isStreaming: true,
-                    }
-                  : msg
-              )
-            );
+            updateActiveAssistant((msg) => ({
+              ...msg,
+              thinking: (msg.thinking || '') + delta,
+              thinkingDurationSec: durationSec,
+              isStreaming: true,
+            }));
             break;
           }
 
           case 'tool_start': {
-            const msgId = activeMessageIdRef.current;
-            if (!msgId || !ev.toolName) break;
+            if (!ev.toolName) break;
+            thinkingStartRef.current = null;
 
             let parsedArgs: Record<string, unknown> | undefined;
             try {
@@ -430,79 +737,58 @@ export function useCopilot() {
               startedAt: Date.now(),
             };
 
-            setMessages((prev) =>
-              prev.map((msg) =>
-                msg.id === msgId ? { ...msg, toolCalls: [...(msg.toolCalls || []), newTool] } : msg
-              )
-            );
+            updateActiveAssistant((msg) => ({
+              ...msg,
+              isStreaming: true,
+              toolCalls: [...(msg.toolCalls || []), newTool],
+            }));
             break;
           }
 
           case 'tool_update': {
-            const msgId = activeMessageIdRef.current;
-            if (!msgId || !ev.toolCallId) break;
-            setMessages((prev) =>
-              prev.map((msg) =>
-                msg.id !== msgId
-                  ? msg
-                  : {
-                      ...msg,
-                      toolCalls: (msg.toolCalls || []).map((t) =>
-                        t.id === ev.toolCallId ? { ...t, result: ev.result } : t
-                      ),
-                    }
-              )
-            );
+            if (!ev.toolCallId) break;
+            updateActiveAssistant((msg) => ({
+              ...msg,
+              toolCalls: (msg.toolCalls || []).map((t) =>
+                t.id === ev.toolCallId ? { ...t, result: ev.result } : t
+              ),
+            }));
             break;
           }
 
           case 'tool_end': {
-            const msgId = activeMessageIdRef.current;
-            if (!msgId || !ev.toolName) break;
-
-            setMessages((prev) =>
-              prev.map((msg) => {
-                if (msg.id !== msgId) return msg;
-                const calls = (msg.toolCalls || []).map((t) => {
-                  const same = ev.toolCallId
-                    ? t.id === ev.toolCallId
-                    : t.name === ev.toolName && t.status === 'running';
-                  return same
-                    ? {
-                        ...t,
-                        name: ev.toolName || t.name,
-                        status: ev.isError ? ('failed' as const) : ('completed' as const),
-                        result: ev.result,
-                        endedAt: Date.now(),
-                      }
-                    : t;
-                });
-                return { ...msg, toolCalls: calls };
-              })
-            );
+            if (!ev.toolName) break;
+            updateActiveAssistant((msg) => ({
+              ...msg,
+              toolCalls: (msg.toolCalls || []).map((t) => {
+                const same = ev.toolCallId
+                  ? t.id === ev.toolCallId
+                  : t.name === ev.toolName && t.status === 'running';
+                return same
+                  ? {
+                      ...t,
+                      name: ev.toolName || t.name,
+                      status: ev.isError ? ('failed' as const) : ('completed' as const),
+                      result: ev.result,
+                      endedAt: Date.now(),
+                    }
+                  : t;
+              }),
+            }));
             break;
           }
 
           case 'approval_required': {
-            const msgId = activeMessageIdRef.current;
-            if (!msgId || !ev.approval) break;
-
-            setMessages((prev) =>
-              prev.map((msg) =>
-                msg.id === msgId
-                  ? {
-                      ...msg,
-                      approval: ev.approval,
-                    }
-                  : msg
-              )
-            );
+            if (!ev.approval) break;
+            updateActiveAssistant((msg) => ({
+              ...msg,
+              approval: ev.approval,
+            }));
             break;
           }
 
           case 'oauth_open_url': {
             const launchUrl = typeof ev.data?.launchUrl === 'string' ? ev.data.launchUrl : undefined;
-            // Remote panels cannot reach the server's 127.0.0.1 launchUrl shortcut; open the full OAuth URL.
             const targetUrl = ev.url || launchUrl;
             setOauthError(null);
             setOauthPrompt((prev) => ({
@@ -530,12 +816,15 @@ export function useCopilot() {
 
           case 'ready':
           case 'commands_update': {
-            refreshEngine();
+            void refreshEngine();
             break;
           }
 
           case 'state': {
             const d = ev.data || {};
+            if (d.sessionPath) syncActiveSession(d.sessionPath, false);
+            if (d.queue) setQueue(normalizeQueue(d.queue));
+            if (d.isStreaming === true) syncProcessing(true);
             if (d.contextUsage) setContextUsage(d.contextUsage);
             void requestJson<SessionStats>('/api/v1/copilot/stats').then((r) => {
               if (r.ok && r.data) setStats(r.data);
@@ -552,7 +841,13 @@ export function useCopilot() {
             }
             if (Array.isArray(d.todoPhases)) {
               const mapStatus = (st: string): AgentTodo['status'] =>
-                st === 'completed' ? 'completed' : st === 'in_progress' ? 'in_progress' : st === 'abandoned' || st === 'blocked' ? 'failed' : 'pending';
+                st === 'completed'
+                  ? 'completed'
+                  : st === 'in_progress'
+                    ? 'in_progress'
+                    : st === 'abandoned' || st === 'blocked'
+                      ? 'failed'
+                      : 'pending';
               const list: AgentTodo[] = [];
               d.todoPhases.forEach((ph: any, pi: number) =>
                 (ph.tasks || []).forEach((t: any, ti: number) =>
@@ -570,7 +865,6 @@ export function useCopilot() {
           }
 
           case 'command_output': {
-            // Output of a locally handled slash command (/skills list, /status, ...).
             const text: string = ev.delta || '';
             if (!text) break;
             if (silentCommandRef.current) {
@@ -578,6 +872,7 @@ export function useCopilot() {
               setNotice({ level: 'info', text: text.replace(/^Plugins reloaded\.?$/, 'Skills reloaded.') });
               break;
             }
+            if (!isViewingActive()) break;
             const msgId = activeMessageIdRef.current;
             if (msgId) {
               setMessages((prev) =>
@@ -602,12 +897,16 @@ export function useCopilot() {
           case 'compaction_end': {
             if (ev.data?.error) {
               setNotice({ level: 'error', text: `Compaction failed: ${ev.data.error}` });
-            } else if (!ev.data?.aborted) {
+            } else if (!ev.data?.aborted && !ev.data?.skipped) {
               setNotice(null);
-              setMessages((prev) => [
-                ...prev,
-                { id: `compact_${Date.now()}`, role: 'system', kind: 'compaction', content: '', timestamp: Date.now() },
-              ]);
+              if (isViewingActive()) {
+                setMessages((prev) => [
+                  ...prev,
+                  { id: `compact_${Date.now()}`, role: 'system', kind: 'compaction', content: '', timestamp: Date.now() },
+                ]);
+              }
+            } else {
+              setNotice(null);
             }
             break;
           }
@@ -624,6 +923,52 @@ export function useCopilot() {
             if (!ev.data?.success) {
               const formatted = formatCopilotError(ev.delta || 'Retries exhausted.');
               setNotice({ level: 'error', text: formatted.text, isQuota: formatted.isQuota });
+              if (isViewingActive()) {
+                const msgId = activeMessageIdRef.current || lastAssistantMsgIdRef.current;
+                if (msgId) {
+                  setMessages((prev) =>
+                    prev.map((msg) =>
+                      msg.id === msgId
+                        ? { ...msg, content: msg.content || `Error: ${formatted.text}`, isStreaming: false }
+                        : msg
+                    )
+                  );
+                }
+              }
+              syncProcessing(false);
+              setTurnStartedAt(null);
+              activeMessageIdRef.current = null;
+            }
+            break;
+          }
+
+          case 'assistant_error': {
+            // reason "aborted" is the user's Stop; anything else is a provider/model failure.
+            const isAborted = ev.level === 'aborted';
+            if (!isAborted) {
+              const formatted = formatCopilotError(ev.delta || 'Model request failed.');
+              setNotice({ level: 'error', text: formatted.text, isQuota: formatted.isQuota });
+            }
+            if (isViewingActive()) {
+              const msgId = activeMessageIdRef.current || lastAssistantMsgIdRef.current;
+              if (msgId) {
+                const text = isAborted ? 'Stopped.' : `Error: ${ev.delta || 'the model request failed'}`;
+                setMessages((prev) =>
+                  prev.map((msg) =>
+                    msg.id === msgId
+                      ? { ...msg, content: msg.content ? `${msg.content}\n\n_${text}_` : `_${text}_` }
+                      : msg
+                  )
+                );
+              }
+            }
+            break;
+          }
+
+          case 'error': {
+            const formatted = formatCopilotError(ev.delta || 'Engine error');
+            setNotice({ level: 'error', text: formatted.text, isQuota: formatted.isQuota });
+            if (isViewingActive()) {
               const msgId = activeMessageIdRef.current || lastAssistantMsgIdRef.current;
               if (msgId) {
                 setMessages((prev) =>
@@ -634,50 +979,32 @@ export function useCopilot() {
                   )
                 );
               }
-              setIsProcessing(false);
-              activeMessageIdRef.current = null;
             }
-            break;
-          }
-
-          case 'assistant_error': {
-            const formatted = formatCopilotError(ev.delta || 'Model request failed.');
-            setNotice({ level: 'error', text: formatted.text, isQuota: formatted.isQuota });
-            break;
-          }
-
-          case 'error': {
-            const formatted = formatCopilotError(ev.delta || 'Engine error');
-            setNotice({ level: 'error', text: formatted.text, isQuota: formatted.isQuota });
-            const msgId = activeMessageIdRef.current || lastAssistantMsgIdRef.current;
-            if (msgId) {
-              setMessages((prev) =>
-                prev.map((msg) =>
-                  msg.id === msgId
-                    ? { ...msg, content: msg.content || `Error: ${formatted.text}`, isStreaming: false }
-                    : msg
-                )
-              );
-            }
-            setIsProcessing(false);
+            syncProcessing(false);
+            setTurnStartedAt(null);
             activeMessageIdRef.current = null;
             break;
           }
 
           case 'engine_exit': {
-            setIsProcessing(false);
+            syncProcessing(false);
+            setTurnStartedAt(null);
+            setQueue(EMPTY_QUEUE);
+            setUiPrompt(null);
+            setAskPrompt(null);
+            setFormPrompt(null);
             activeMessageIdRef.current = null;
-            refreshEngine();
+            void refreshEngine();
             break;
           }
 
           case 'session_info': {
-            refreshSessions();
+            void refreshSessions();
             break;
           }
 
           case 'workdir': {
-            refreshEngine();
+            void refreshEngine();
             void resetView();
             break;
           }
@@ -687,21 +1014,31 @@ export function useCopilot() {
             const d = ev.data;
             if (!d?.id && d?.index === undefined) break;
             const key = d.id || `idx_${d.index}`;
+            const now = Date.now();
             setSubagents((prev) => {
-              const i = prev.findIndex((x) => x.id === key || (d.index !== undefined && x.index === d.index && x.agent === d.agent));
+              const i = prev.findIndex(
+                (x) => x.id === key || (d.index !== undefined && x.index === d.index && x.agent === d.agent)
+              );
+              const nextStatus = d.status || (i >= 0 ? prev[i].status : 'running');
+              const isRunning = nextStatus === 'started' || nextStatus === 'running';
               const next: Subagent = {
                 id: key,
                 index: d.index ?? 0,
                 agent: d.agent,
-                // Lifecycle frames carry the subagent's name; progress frames only its raw task text.
-                description: d.id ? d.description ?? d.id : i >= 0 ? prev[i].description : d.task ?? d.assignment,
-                status: d.status || (i >= 0 ? prev[i].status : 'running'),
-                startedAt: i >= 0 ? prev[i].startedAt : Date.now(),
+                description: d.id
+                  ? d.description ?? d.id
+                  : i >= 0
+                    ? prev[i].description
+                    : d.task ?? d.assignment,
+                status: nextStatus,
+                startedAt: i >= 0 ? prev[i].startedAt : d.lastUpdate || now,
+                endedAt: isRunning ? undefined : i >= 0 ? prev[i].endedAt || now : now,
+                lastUpdate: d.lastUpdate || now,
                 detached: d.detached,
               };
               if (i >= 0) {
                 const copy = [...prev];
-                copy[i] = { ...prev[i], ...next, id: d.id || prev[i].id, status: d.status || prev[i].status };
+                copy[i] = { ...prev[i], ...next, id: d.id || prev[i].id, status: nextStatus };
                 return copy;
               }
               return [...prev, next];
@@ -715,6 +1052,7 @@ export function useCopilot() {
               kind: 'select',
               title: ev.delta || 'Choose an option',
               options: ev.data?.options || [],
+              approval: Boolean(ev.data?.approval),
             });
             break;
           }
@@ -724,18 +1062,11 @@ export function useCopilot() {
             break;
           }
 
-          case 'assistant_error': {
-            // reason "aborted" is the user's Stop; anything else is a provider/model failure.
-            const msgId = activeMessageIdRef.current;
-            if (!msgId) break;
-            const text = ev.level === 'aborted' ? 'Stopped.' : `Error: ${ev.delta || 'the model request failed'}`;
-            setMessages((prev) =>
-              prev.map((msg) =>
-                msg.id === msgId
-                  ? { ...msg, content: msg.content ? `${msg.content}\n\n_${text}_` : `_${text}_` }
-                  : msg
-              )
-            );
+          case 'ui_form': {
+            setFormPrompt({
+              id: ev.token,
+              html: typeof ev.data?.html === 'string' ? ev.data.html : '',
+            });
             break;
           }
 
@@ -749,7 +1080,7 @@ export function useCopilot() {
               setOauthError(null);
               setNotice({ level: 'info', text: 'Signed in.' });
             }
-            refreshEngine();
+            void refreshEngine();
             break;
           }
 
@@ -761,6 +1092,7 @@ export function useCopilot() {
           case 'ui_cancel': {
             setAskPrompt((prev) => (prev && prev.id === ev.token ? null : prev));
             setUiPrompt((prev) => (prev && prev.id === ev.token ? null : prev));
+            setFormPrompt((prev) => (prev && prev.id === ev.token ? null : prev));
             break;
           }
 
@@ -772,23 +1104,35 @@ export function useCopilot() {
           }
 
           case 'agent_end': {
-            const msgId = activeMessageIdRef.current;
-            if (msgId) {
+            if (isViewingActive()) {
+              const msgId = activeMessageIdRef.current;
               setMessages((prev) =>
-                prev.map((msg) =>
-                  msg.id === msgId ? { ...msg, isStreaming: false } : msg
-                )
+                prev.map((msg) => {
+                  if (msgId ? msg.id !== msgId && !msg.isStreaming : !msg.isStreaming) return msg;
+                  return {
+                    ...msg,
+                    isStreaming: false,
+                    approval: undefined,
+                    toolCalls: msg.toolCalls?.map((t) =>
+                      t.status === 'running' ? { ...t, status: 'completed' as const, endedAt: Date.now() } : t
+                    ),
+                  };
+                })
               );
             }
-            setIsProcessing(false);
+            syncProcessing(false);
+            setTurnStartedAt(null);
+            setQueue(EMPTY_QUEUE);
             activeMessageIdRef.current = null;
             thinkingStartRef.current = null;
-            refreshEngine();
-            refreshSessions();
+            void refreshEngine();
+            void refreshSessions();
             break;
           }
         }
-      } catch {}
+      } catch {
+        // Ignore malformed SSE payloads
+      }
     };
 
     eventSource.onerror = () => {
@@ -798,77 +1142,96 @@ export function useCopilot() {
     return () => {
       eventSource.close();
     };
-  }, [refreshEngine, loadHistory, refreshSessions]);
+  }, [isViewingActive, loadHistory, refreshEngine, refreshSessions, resetView, syncActiveSession, syncProcessing]);
 
   // Set Autonomy Mode
   const setAutonomyMode = useCallback(
     async (mode: AutonomyMode) => {
+      const prevMode = status.autonomyMode;
       setStatus((prev) => ({ ...prev, autonomyMode: mode }));
-      await requestJson('/api/v1/copilot/mode', {
+      const res = await requestJson('/api/v1/copilot/mode', {
         method: 'POST',
         body: JSON.stringify({ mode }),
       });
+      if (!res.ok) {
+        setStatus((prev) => ({ ...prev, autonomyMode: prevMode }));
+        setNotice({ level: 'error', text: res.error || 'Could not change approval mode' });
+        return;
+      }
       await refreshEngine();
     },
-    [refreshEngine]
+    [refreshEngine, status.autonomyMode]
   );
 
-  // Send prompt
+  // Send prompt or steer/queue when busy; returns true when accepted so caller knows whether to clear draft
   const sendPrompt = useCallback(
     async (
       messageText: string,
       attachedFiles: string[] = [],
-      images: Array<{ data: string; mimeType: string; name?: string }> = []
-    ) => {
-      if (!messageText.trim() && images.length === 0) return;
+      images: Array<{ data: string; mimeType: string; name?: string }> = [],
+      overrideMode?: 'steer' | 'followUp'
+    ): Promise<boolean> => {
+      if (!messageText.trim() && images.length === 0) return false;
 
-      if (isProcessing) {
-        // A turn is running: deliver as a steering message instead of dropping it.
-        const queued = await requestJson('/api/v1/copilot/queue', {
-          method: 'POST',
-          body: JSON.stringify({ message: messageText.trim(), mode: 'steer' }),
+      if (isViewingOtherWhileBusy) {
+        setNotice({
+          level: 'warning',
+          text: 'Switch back to the running conversation to send or steer.',
         });
-        if (queued.ok) {
-          setMessages((prev) => [
-            ...prev,
-            { id: `u_${Date.now()}`, role: 'user', content: messageText.trim(), timestamp: Date.now() },
-          ]);
-        } else {
-          setNotice({ level: 'error', text: queued.error || 'Could not steer the running turn' });
-        }
-        return;
+        return false;
       }
 
+      let fullPrompt = messageText.trim();
+      if (attachedFiles.length > 0) {
+        fullPrompt = `${attachedFiles.map((f) => `@${f}`).join(' ')}${fullPrompt ? `\n\n${fullPrompt}` : ''}`;
+      }
+
+      const cleanImages = images.map((i) => ({ data: i.data, mimeType: i.mimeType }));
+
+      if (isProcessingRef.current) {
+        const modeToUse = overrideMode || busyMode;
+        const queued = await requestJson('/api/v1/copilot/queue', {
+          method: 'POST',
+          body: JSON.stringify({ message: fullPrompt, mode: modeToUse, images: cleanImages }),
+        });
+        if (queued.ok) {
+          setQueue((prev) => ({
+            ...prev,
+            steering: modeToUse === 'steer' ? [...prev.steering, fullPrompt] : prev.steering,
+            followUp: modeToUse === 'followUp' ? [...prev.followUp, fullPrompt] : prev.followUp,
+          }));
+          return true;
+        }
+        setNotice({ level: 'error', text: queued.error || 'Could not steer the running turn' });
+        return false;
+      }
+
+      const now = Date.now();
       const userMsg: CopilotMessage = {
-        id: `u_${Date.now()}`,
+        id: `u_${now}`,
         role: 'user',
         content: messageText.trim(),
         attached: attachedFiles.length ? attachedFiles : undefined,
-        images: images.length ? images.map((i) => ({ mimeType: i.mimeType, data: i.data })) : undefined,
-        timestamp: Date.now(),
+        images: images.length ? cleanImages : undefined,
+        timestamp: now,
       };
 
-      const assistantId = `a_${Date.now()}`;
+      const assistantId = `a_${now}`;
       const assistantMsg: CopilotMessage = {
         id: assistantId,
         role: 'assistant',
         content: '',
-        timestamp: Date.now(),
+        timestamp: now,
         isStreaming: true,
       };
 
       activeMessageIdRef.current = assistantId;
       lastAssistantMsgIdRef.current = assistantId;
       thinkingStartRef.current = null;
-      setIsProcessing(true);
+      syncProcessing(true);
+      setTurnStartedAt(now);
 
       setMessages((prev) => [...prev, userMsg, assistantMsg]);
-
-      let fullPrompt = messageText.trim();
-      if (attachedFiles.length > 0) {
-        // omp's native file mention syntax; paths are relative to its working directory.
-        fullPrompt = `${attachedFiles.map((f) => `@${f}`).join(' ')}\n\n${fullPrompt}`;
-      }
 
       let keepStreaming = false;
       try {
@@ -879,7 +1242,7 @@ export function useCopilot() {
             method: 'POST',
             body: JSON.stringify({
               message: fullPrompt,
-              images: images.map((i) => ({ data: i.data, mimeType: i.mimeType })),
+              images: cleanImages,
             }),
           });
 
@@ -888,41 +1251,101 @@ export function useCopilot() {
             break;
           }
 
-          // Auto-retry on transient network drops or proxy hiccups (502, 503, 504)
-          const isNetworkErr = res.error === 'Cannot reach the server' || [502, 503, 504].includes(res.status || 0);
+          const isNetworkErr =
+            res.error === 'Cannot reach the server' || [502, 503, 504].includes(res.status || 0);
           if (attempt < MAX_ATTEMPTS && isNetworkErr) {
             setNotice({
               level: 'warning',
               text: `Connecting to server (${attempt}/${MAX_ATTEMPTS})…`,
             });
             await new Promise((r) => setTimeout(r, attempt * 600));
+          } else {
+            break;
           }
         }
 
         if (res?.ok) {
           keepStreaming = true;
-        } else {
-          setNotice({ level: 'error', text: 'Server unreachable. Please try again.' });
-          setMessages((prev) =>
-            prev.map((msg) =>
-              msg.id === assistantId
-                ? {
-                    ...msg,
-                    content: `⚠️ **Unable to reach the server** (${res?.error || 'connection failed'}). Please try again.`,
-                    isStreaming: false,
-                  }
-                : msg
-            )
-          );
+          return true;
         }
+
+        const errText = res?.error || 'Server unreachable. Please try again.';
+        setNotice({ level: 'error', text: errText });
+        setMessages((prev) =>
+          prev.map((msg) =>
+            msg.id === assistantId
+              ? {
+                  ...msg,
+                  content: `⚠️ **Unable to send message** (${errText}).`,
+                  isStreaming: false,
+                }
+              : msg
+          )
+        );
+        return false;
       } finally {
         if (!keepStreaming) {
-          setIsProcessing(false);
+          syncProcessing(false);
+          setTurnStartedAt(null);
+          activeMessageIdRef.current = null;
         }
       }
     },
-    [isProcessing]
+    [busyMode, isViewingOtherWhileBusy, syncProcessing]
   );
+
+  const removeQueued = useCallback(
+    async (
+      message: string,
+      queueType: 'steering' | 'followUp'
+    ): Promise<{ removed: boolean; text: string; images?: Array<{ data: string; mimeType: string }> }> => {
+      const res = await requestJson<{
+        removed: boolean;
+        images?: Array<{ data: string; mimeType: string }>;
+      }>('/api/v1/copilot/queue/remove', {
+        method: 'POST',
+        body: JSON.stringify({ message, queue: queueType }),
+      });
+      if (res.ok && res.data?.removed) {
+        setQueue((prev) => ({
+          ...prev,
+          [queueType]: prev[queueType].filter((m, idx) => {
+            if (queueType === 'steering' && idx < prev.liveSteered) return true;
+            return m !== message;
+          }),
+        }));
+        return { removed: true, text: message, images: res.data.images };
+      }
+      if (!res.ok) {
+        setNotice({ level: 'error', text: res.error || 'Could not remove queued message' });
+      }
+      return { removed: false, text: message };
+    },
+    []
+  );
+
+  const promoteQueued = useCallback(async (message: string) => {
+    const res = await requestJson<{ promoted: boolean }>('/api/v1/copilot/queue/promote', {
+      method: 'POST',
+      body: JSON.stringify({ message }),
+    });
+    if (res.ok && res.data?.promoted) {
+      setQueue((prev) => ({
+        ...prev,
+        followUp: prev.followUp.filter((m) => m !== message),
+        steering: [...prev.steering, message],
+      }));
+    } else if (!res.ok) {
+      setNotice({ level: 'error', text: res.error || 'Could not promote follow-up' });
+    }
+  }, []);
+
+  const deliverQueuedNow = useCallback(async () => {
+    const res = await requestJson('/api/v1/copilot/queue/deliver', { method: 'POST', body: '{}' });
+    if (!res.ok) {
+      setNotice({ level: 'error', text: res.error || 'Could not deliver queued message' });
+    }
+  }, []);
 
   // Confirm safe mode approval
   const confirmApproval = useCallback(async (id: string, confirmed: boolean) => {
@@ -936,19 +1359,54 @@ export function useCopilot() {
     );
   }, []);
 
-  // Abort active execution
-  const abort = useCallback(async () => {
+  // Abort active execution cleanly and return any withdrawn queued drafts
+  const abort = useCallback(async (): Promise<RestoredQueuedMessage[]> => {
+    const res = await requestJson<{
+      status: string;
+      restored?: {
+        steering?: RestoredQueuedMessage[];
+        followUp?: RestoredQueuedMessage[];
+      };
+    }>('/api/v1/copilot/abort', { method: 'POST' });
+
+    if (!res.ok) {
+      setNotice({ level: 'error', text: res.error || 'Could not stop the active turn' });
+      return [];
+    }
+
     const msgId = activeMessageIdRef.current || lastAssistantMsgIdRef.current;
-    await requestJson('/api/v1/copilot/abort', { method: 'POST' });
-    if (msgId) {
+    if (isViewingActive()) {
       setMessages((prev) =>
-        prev.map((msg) => (msg.id === msgId ? { ...msg, isStreaming: false } : msg))
+        prev.map((msg) =>
+          msg.id === msgId || msg.isStreaming || msg.approval
+            ? {
+                ...msg,
+                isStreaming: false,
+                approval: undefined,
+                toolCalls: msg.toolCalls?.map((t) =>
+                  t.status === 'running'
+                    ? { ...t, status: 'failed' as const, result: t.result || 'Stopped', endedAt: Date.now() }
+                    : t
+                ),
+              }
+            : msg
+        )
       );
     }
-    setIsProcessing(false);
+
+    syncProcessing(false);
+    setTurnStartedAt(null);
+    setQueue(EMPTY_QUEUE);
+    setAskPrompt(null);
+    setUiPrompt(null);
+    setFormPrompt(null);
     activeMessageIdRef.current = null;
     thinkingStartRef.current = null;
-  }, []);
+
+    const restored = res.data?.restored;
+    if (!restored) return [];
+    return [...(restored.steering || []), ...(restored.followUp || [])];
+  }, [isViewingActive, syncProcessing]);
 
   // Change where omp runs: workspace root, one site, or a throw-away temp dir.
   const setWorkDir = useCallback(
@@ -994,10 +1452,6 @@ export function useCopilot() {
       setNotice({ level: 'info', text: 'Nothing to compact yet.' });
     } else {
       setNotice(null);
-      setMessages((prev) => [
-        ...prev,
-        { id: `compact_${Date.now()}`, role: 'system', kind: 'compaction', content: res.data?.summary || '', timestamp: Date.now() },
-      ]);
     }
     return !!res.ok;
   }, []);
@@ -1020,6 +1474,14 @@ export function useCopilot() {
       body: JSON.stringify({ id, value }),
     });
     setUiPrompt(null);
+  }, []);
+
+  const submitForm = useCallback(async (id: string, data: Record<string, unknown> | null) => {
+    await requestJson('/api/v1/copilot/form', {
+      method: 'POST',
+      body: JSON.stringify(data === null ? { id, cancel: true } : { id, data }),
+    });
+    setFormPrompt(null);
   }, []);
 
   const cancelSubagent = useCallback(async (id: string) => {
@@ -1102,7 +1564,10 @@ export function useCopilot() {
   return {
     sessions,
     activeSessionId,
+    viewingSessionId,
+    isViewingOtherWhileBusy,
     switchSession,
+    jumpToRunningSession,
     createNewChat,
     deleteSession,
     messages,
@@ -1125,6 +1590,8 @@ export function useCopilot() {
     dismissNotice,
     uiPrompt,
     submitUiInput,
+    formPrompt,
+    submitForm,
     todos,
     subagents,
     cancelSubagent,
@@ -1144,6 +1611,13 @@ export function useCopilot() {
     status,
     setAutonomyMode,
     isProcessing,
+    turnStartedAt,
+    queue,
+    busyMode,
+    setBusyMode,
+    removeQueued,
+    promoteQueued,
+    deliverQueuedNow,
     connectionError,
     sendPrompt,
     confirmApproval,

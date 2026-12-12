@@ -253,12 +253,12 @@ func scanPHPSite(row interface{ Scan(...any) error }) (PHPSite, error) {
 const phpSiteCols = `app_id, owner_id, site_uid, site_type, php_version, root_dir, settings_json, created_at`
 
 func (s *Store) GetPHPSite(ctx context.Context, appID string) (PHPSite, error) {
-	return scanPHPSite(s.db.QueryRowContext(ctx, `SELECT `+phpSiteCols+` FROM php_sites WHERE app_id = ?`, appID))
+	return scanPHPSite(s.reader().QueryRowContext(ctx, `SELECT `+phpSiteCols+` FROM php_sites WHERE app_id = ?`, appID))
 }
 
 func (s *Store) IsPHPSite(ctx context.Context, appID string) bool {
 	var one int
-	err := s.db.QueryRowContext(ctx, `SELECT 1 FROM php_sites WHERE app_id = ?`, appID).Scan(&one)
+	err := s.reader().QueryRowContext(ctx, `SELECT 1 FROM php_sites WHERE app_id = ?`, appID).Scan(&one)
 	return err == nil
 }
 
@@ -275,7 +275,7 @@ func (s *Store) ListPHPSitesForRuntime(ctx context.Context, ownerID int64, versi
 }
 
 func (s *Store) listPHPSites(ctx context.Context, q string, args ...any) ([]PHPSite, error) {
-	rows, err := s.db.QueryContext(ctx, q, args...)
+	rows, err := s.reader().QueryContext(ctx, q, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -298,7 +298,7 @@ func (s *Store) UpdatePHPSite(ctx context.Context, st PHPSite) error {
 }
 
 func (s *Store) CountPHPSitesByVersion(ctx context.Context) (map[string]int, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT php_version, COUNT(*) FROM php_sites WHERE php_version != '' GROUP BY php_version`)
+	rows, err := s.reader().QueryContext(ctx, `SELECT php_version, COUNT(*) FROM php_sites WHERE php_version != '' GROUP BY php_version`)
 	if err != nil {
 		return nil, err
 	}
@@ -319,7 +319,7 @@ func (s *Store) CountPHPSitesByVersion(ctx context.Context) (map[string]int, err
 
 func (s *Store) CountPHPDatabasesForOwner(ctx context.Context, ownerID int64) (int, error) {
 	var n int
-	err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM php_databases d JOIN apps a ON a.id = d.app_id WHERE a.owner_id = ?`, ownerID).Scan(&n)
+	err := s.reader().QueryRowContext(ctx, `SELECT COUNT(*) FROM php_databases d JOIN apps a ON a.id = d.app_id WHERE a.owner_id = ?`, ownerID).Scan(&n)
 	return n, err
 }
 
@@ -333,7 +333,7 @@ func (s *Store) CreatePHPDatabase(ctx context.Context, d PHPDatabase) (int64, er
 }
 
 func (s *Store) ListPHPDatabases(ctx context.Context, appID string) ([]PHPDatabase, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT id, app_id, db_name, db_user, created_at FROM php_databases WHERE app_id = ? ORDER BY id`, appID)
+	rows, err := s.reader().QueryContext(ctx, `SELECT id, app_id, db_name, db_user, created_at FROM php_databases WHERE app_id = ? ORDER BY id`, appID)
 	if err != nil {
 		return nil, err
 	}
@@ -354,7 +354,7 @@ func (s *Store) ListPHPDatabases(ctx context.Context, appID string) ([]PHPDataba
 func (s *Store) GetPHPDatabase(ctx context.Context, appID string, id int64) (PHPDatabase, error) {
 	var d PHPDatabase
 	var created string
-	err := s.db.QueryRowContext(ctx, `SELECT id, app_id, db_name, db_user, created_at FROM php_databases WHERE id = ? AND app_id = ?`, id, appID).
+	err := s.reader().QueryRowContext(ctx, `SELECT id, app_id, db_name, db_user, created_at FROM php_databases WHERE id = ? AND app_id = ?`, id, appID).
 		Scan(&d.ID, &d.AppID, &d.DBName, &d.DBUser, &created)
 	if err != nil {
 		return PHPDatabase{}, err
@@ -372,7 +372,7 @@ func (s *Store) DeletePHPDatabase(ctx context.Context, id int64) error {
 
 func (s *Store) CountPHPCronJobsForOwner(ctx context.Context, ownerID int64) (int, error) {
 	var n int
-	err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM php_cron_jobs j JOIN apps a ON a.id = j.app_id WHERE a.owner_id = ?`, ownerID).Scan(&n)
+	err := s.reader().QueryRowContext(ctx, `SELECT COUNT(*) FROM php_cron_jobs j JOIN apps a ON a.id = j.app_id WHERE a.owner_id = ?`, ownerID).Scan(&n)
 	return n, err
 }
 
@@ -408,7 +408,7 @@ func (s *Store) ListAllEnabledPHPCronJobs(ctx context.Context) ([]PHPCronJob, er
 }
 
 func (s *Store) listPHPCron(ctx context.Context, q string, args ...any) ([]PHPCronJob, error) {
-	rows, err := s.db.QueryContext(ctx, q, args...)
+	rows, err := s.reader().QueryContext(ctx, q, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -425,7 +425,7 @@ func (s *Store) listPHPCron(ctx context.Context, q string, args ...any) ([]PHPCr
 }
 
 func (s *Store) GetPHPCronJob(ctx context.Context, appID string, id int64) (PHPCronJob, error) {
-	return scanPHPCron(s.db.QueryRowContext(ctx, `SELECT `+phpCronCols+` FROM php_cron_jobs WHERE id = ? AND app_id = ?`, id, appID))
+	return scanPHPCron(s.reader().QueryRowContext(ctx, `SELECT `+phpCronCols+` FROM php_cron_jobs WHERE id = ? AND app_id = ?`, id, appID))
 }
 
 func (s *Store) UpdatePHPCronJob(ctx context.Context, j PHPCronJob) error {
@@ -452,7 +452,7 @@ func (s *Store) DeletePHPCronJob(ctx context.Context, appID string, id int64) er
 
 func (s *Store) GetPHPUserLimits(ctx context.Context, userID int64) PHPUserLimits {
 	l := PHPUserLimits{UserID: userID, MaxDatabases: DefaultPHPMaxDatabases, MaxCronJobs: DefaultPHPMaxCronJobs}
-	_ = s.db.QueryRowContext(ctx, `SELECT max_databases, max_cron_jobs FROM php_user_limits WHERE user_id = ?`, userID).
+	_ = s.reader().QueryRowContext(ctx, `SELECT max_databases, max_cron_jobs FROM php_user_limits WHERE user_id = ?`, userID).
 		Scan(&l.MaxDatabases, &l.MaxCronJobs)
 	return l
 }
@@ -490,7 +490,7 @@ type PHPDBGrant struct {
 
 func (s *Store) CountPHPDBUsersForOwner(ctx context.Context, ownerID int64) (int, error) {
 	var n int
-	err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM php_db_users u JOIN apps a ON a.id = u.app_id WHERE a.owner_id = ?`, ownerID).Scan(&n)
+	err := s.reader().QueryRowContext(ctx, `SELECT COUNT(*) FROM php_db_users u JOIN apps a ON a.id = u.app_id WHERE a.owner_id = ?`, ownerID).Scan(&n)
 	return n, err
 }
 
@@ -504,7 +504,7 @@ func (s *Store) CreatePHPDBUser(ctx context.Context, appID, userName string) (in
 }
 
 func (s *Store) ListPHPDBUsers(ctx context.Context, appID string) ([]PHPDBUser, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT id, app_id, user_name, created_at FROM php_db_users WHERE app_id = ? ORDER BY id`, appID)
+	rows, err := s.reader().QueryContext(ctx, `SELECT id, app_id, user_name, created_at FROM php_db_users WHERE app_id = ? ORDER BY id`, appID)
 	if err != nil {
 		return nil, err
 	}
@@ -525,7 +525,7 @@ func (s *Store) ListPHPDBUsers(ctx context.Context, appID string) ([]PHPDBUser, 
 func (s *Store) GetPHPDBUser(ctx context.Context, appID string, id int64) (PHPDBUser, error) {
 	var u PHPDBUser
 	var created string
-	err := s.db.QueryRowContext(ctx, `SELECT id, app_id, user_name, created_at FROM php_db_users WHERE id = ? AND app_id = ?`, id, appID).
+	err := s.reader().QueryRowContext(ctx, `SELECT id, app_id, user_name, created_at FROM php_db_users WHERE id = ? AND app_id = ?`, id, appID).
 		Scan(&u.ID, &u.AppID, &u.UserName, &created)
 	if err != nil {
 		return PHPDBUser{}, err
@@ -541,7 +541,7 @@ func (s *Store) DeletePHPDBUser(ctx context.Context, id int64) error {
 
 // ListPHPGrants returns every grant between the site's databases and users.
 func (s *Store) ListPHPGrants(ctx context.Context, appID string) ([]PHPDBGrant, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT g.db_id, g.user_id, g.access FROM php_db_grants g
+	rows, err := s.reader().QueryContext(ctx, `SELECT g.db_id, g.user_id, g.access FROM php_db_grants g
 JOIN php_databases d ON d.id = g.db_id WHERE d.app_id = ? ORDER BY g.db_id, g.user_id`, appID)
 	if err != nil {
 		return nil, err
@@ -579,7 +579,7 @@ func (s *Store) ReplacePHPUserGrants(ctx context.Context, userID int64, grants [
 // GetPHPSecurityJSON returns the stored protection settings of a site ("" when none were saved).
 func (s *Store) GetPHPSecurityJSON(ctx context.Context, appID string) string {
 	var v string
-	if err := s.db.QueryRowContext(ctx, `SELECT settings_json FROM php_security WHERE app_id = ?`, appID).Scan(&v); err != nil {
+	if err := s.reader().QueryRowContext(ctx, `SELECT settings_json FROM php_security WHERE app_id = ?`, appID).Scan(&v); err != nil {
 		return ""
 	}
 	return v

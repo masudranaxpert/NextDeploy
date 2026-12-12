@@ -29,7 +29,7 @@ ON CONFLICT(id) DO UPDATE SET
 // ListCLISessions returns all sessions active within the last 7 days.
 func (s *Store) ListCLISessions() ([]CLISession, error) {
 	cutoff := time.Now().UTC().Add(-7 * 24 * time.Hour).Format("2006-01-02 15:04:05")
-	rows, err := s.db.Query(`
+	rows, err := s.reader().Query(`
 SELECT id, user_id, hostname, os, arch, version, COALESCE(token_name, ''), COALESCE(token_prefix, ''), last_seen, created_at
 FROM cli_sessions
 WHERE last_seen >= ?
@@ -69,7 +69,7 @@ func (s *Store) PruneStaleCLISessions() error {
 // GetCLISessionUser returns the user_id for a session; sql.ErrNoRows if not found.
 func (s *Store) GetCLISessionUser(sessionID string) (int64, error) {
 	var uid int64
-	err := s.db.QueryRow(`SELECT user_id FROM cli_sessions WHERE id = ?`, sessionID).Scan(&uid)
+	err := s.reader().QueryRow(`SELECT user_id FROM cli_sessions WHERE id = ?`, sessionID).Scan(&uid)
 	if err == sql.ErrNoRows {
 		return 0, sql.ErrNoRows
 	}

@@ -177,25 +177,37 @@ func (p *Panel) phpBackupTypeError(ctx context.Context, appID, backupType string
 
 func (p *Panel) AppBackupManual(c *fiber.Ctx) error {
 	appID := c.Params("id")
+	destID, err := c.ParamsInt("destid")
+	if err != nil {
+		return c.Status(400).JSON(fiber.Map{"error": "invalid destination"})
+	}
+	return p.executeAppBackupManual(c, appID, int64(destID))
+}
+
+func (p *Panel) executeAppBackupManual(c *fiber.Ctx, appID string, destID int64) error {
 	app, err := p.DB.GetApp(c.UserContext(), appID)
 	if err != nil {
 		return c.Status(404).JSON(fiber.Map{"error": "app not found"})
 	}
 
-	destID, err := c.ParamsInt("destid")
-	if err != nil {
+	if destID <= 0 {
 		return c.Status(400).JSON(fiber.Map{"error": "invalid destination"})
 	}
 
 	backupType := strings.TrimSpace(c.FormValue("type"))
 	rawVolumes := c.FormValue("volume_names")
-	if backupType == "" {
-		var j struct {
-			Type        string `json:"type"`
-			BackupType  string `json:"backup_type"`
-			VolumeNames string `json:"volume_names"`
-		}
+	pauseContainers := c.FormValue("pause_containers") == "on" || c.FormValue("pause_containers") == "1" || c.FormValue("pause_containers") == "true"
+
+	var j struct {
+		Type            string `json:"type"`
+		BackupType      string `json:"backup_type"`
+		VolumeNames     string `json:"volume_names"`
+		PauseContainers bool   `json:"pause_containers"`
+	}
+	if len(c.Body()) > 0 {
 		_ = c.BodyParser(&j)
+	}
+	if backupType == "" {
 		backupType = strings.TrimSpace(j.BackupType)
 		if backupType == "" {
 			backupType = strings.TrimSpace(j.Type)
@@ -203,10 +215,14 @@ func (p *Panel) AppBackupManual(c *fiber.Ctx) error {
 		if backupType == "" {
 			backupType = "app"
 		}
-		if rawVolumes == "" && j.VolumeNames != "" {
-			rawVolumes = j.VolumeNames
-		}
 	}
+	if rawVolumes == "" && j.VolumeNames != "" {
+		rawVolumes = j.VolumeNames
+	}
+	if !pauseContainers && j.PauseContainers {
+		pauseContainers = true
+	}
+
 	if !validBackupType(backupType) {
 		return c.Status(400).JSON(fiber.Map{"error": "type must be 'volume', 'app' or 'full'"})
 	}
@@ -234,15 +250,13 @@ func (p *Panel) AppBackupManual(c *fiber.Ctx) error {
 		volumeField = ""
 	}
 
-	dest, err := p.DB.GetBackupDestination(c.UserContext(), int64(destID))
+	dest, err := p.DB.GetBackupDestination(c.UserContext(), destID)
 	if err != nil {
 		return c.Status(404).JSON(fiber.Map{"error": "destination not found"})
 	}
 	if !canUseBackupDestination(c, dest) {
 		return c.Status(403).JSON(fiber.Map{"error": "forbidden"})
 	}
-
-	pauseContainers := c.FormValue("pause_containers") == "on" || c.FormValue("pause_containers") == "1"
 
 	running, err := p.DB.AppHasRunningBackup(c.UserContext(), app.ID)
 	if err != nil {
@@ -311,9 +325,13 @@ func (p *Panel) runBackupJob(_ context.Context, historyID int64, appID string, d
 	}
 
 	if dest.Provider == "gdrive" {
+		p.refreshGoogleDriveTokenIfExpired(ctx, dest.ID, configMap)
 		if configMap["folder_id"] == "" || configMap["folder_id"] == "root" {
-			if fid, ferr := rclone.EnsureGoogleDriveFolder(ctx, configMap["token"], "nextdeploy"); ferr == nil && fid != "" {
+			if fid, updatedTok, ferr := rclone.EnsureGoogleDriveFolderWithClient(ctx, configMap["client_id"], configMap["client_secret"], configMap["token"], "nextdeploy"); ferr == nil && fid != "" {
 				configMap["folder_id"] = fid
+				if updatedTok != "" {
+					configMap["token"] = updatedTok
+				}
 				_ = p.DB.UpdateBackupDestinationConfig(ctx, dest.ID, string(mustMarshal(configMap)))
 			} else {
 				configMap["folder_id"] = "root"
@@ -566,17 +584,24 @@ func (p *Panel) refreshBackupRemotePresence(ctx context.Context, rows []db.Backu
 
 func (p *Panel) AppBackupRestore(c *fiber.Ctx) error {
 	appID := c.Params("id")
+	historyID, err := c.ParamsInt("historyid")
+	if err != nil {
+		return c.Status(400).JSON(fiber.Map{"error": "invalid history id"})
+	}
+	return p.executeAppBackupRestore(c, appID, int64(historyID))
+}
+
+func (p *Panel) executeAppBackupRestore(c *fiber.Ctx, appID string, historyID int64) error {
 	app, err := p.DB.GetApp(c.UserContext(), appID)
 	if err != nil {
 		return c.Status(404).JSON(fiber.Map{"error": "app not found"})
 	}
 
-	historyID, err := c.ParamsInt("historyid")
-	if err != nil {
+	if historyID <= 0 {
 		return c.Status(400).JSON(fiber.Map{"error": "invalid history id"})
 	}
 
-	history, err := p.DB.GetBackupHistory(c.UserContext(), int64(historyID))
+	history, err := p.DB.GetBackupHistory(c.UserContext(), historyID)
 	if err != nil {
 		return c.Status(404).JSON(fiber.Map{"error": "backup not found"})
 	}
@@ -652,12 +677,31 @@ func (p *Panel) AppBackupRestoreStatus(c *fiber.Ctx) error {
 	})
 }
 
+func (p *Panel) refreshGoogleDriveTokenIfExpired(ctx context.Context, destID int64, configMap map[string]string) {
+	if configMap == nil || !rclone.IsTokenExpired(configMap["token"]) {
+		return
+	}
+	cid := configMap["client_id"]
+	csec := configMap["client_secret"]
+	if cid == "" {
+		cid = rclone.RcloneDefaultGDriveClientID
+		csec = rclone.RcloneDefaultGDriveClientSecret
+	}
+	if newTok, err := rclone.RefreshGoogleDriveToken(ctx, cid, csec, configMap["token"]); err == nil && newTok != "" && newTok != configMap["token"] {
+		configMap["token"] = newTok
+		if destID > 0 {
+			_ = p.DB.UpdateBackupDestinationConfig(ctx, destID, string(mustMarshal(configMap)))
+		}
+	}
+}
+
 func (p *Panel) runRestoreJob(ctx context.Context, app db.App, dest db.BackupDestination, history db.BackupHistory, configMap map[string]string) string {
 	var localPath string
 	var err error
 
 	switch dest.Provider {
 	case "gdrive":
+		p.refreshGoogleDriveTokenIfExpired(ctx, dest.ID, configMap)
 		localPath, err = rclone.DownloadFromGoogleDrive(ctx, configMap["client_id"], configMap["client_secret"],
 			configMap["token"], configMap["folder_id"], history.RemotePath)
 	case "r2":
@@ -721,61 +765,85 @@ func (p *Panel) runRestoreJob(ctx context.Context, app db.App, dest db.BackupDes
 
 func (p *Panel) AppBackupScheduleCreate(c *fiber.Ctx) error {
 	appID := c.Params("id")
+	destID, err := c.ParamsInt("destid")
+	if err != nil {
+		return c.Status(400).JSON(fiber.Map{"error": "invalid destination"})
+	}
+	return p.executeAppBackupScheduleCreate(c, appID, int64(destID))
+}
+
+func (p *Panel) executeAppBackupScheduleCreate(c *fiber.Ctx, appID string, destID int64) error {
 	app, err := p.DB.GetApp(c.UserContext(), appID)
 	if err != nil {
 		return c.Status(404).JSON(fiber.Map{"error": "app not found"})
 	}
 
-	destID, err := c.ParamsInt("destid")
-	if err != nil {
+	if destID <= 0 {
 		return c.Status(400).JSON(fiber.Map{"error": "invalid destination"})
 	}
 
 	backupType := strings.TrimSpace(c.FormValue("type"))
 	rawVolNames := c.FormValue("volume_names")
 	cronExpr := strings.TrimSpace(c.FormValue("cron"))
+	pauseContainers := c.FormValue("pause_containers") == "on" || c.FormValue("pause_containers") == "1" || c.FormValue("pause_containers") == "true"
 	retention := 7
+	hasFormRetention := false
 	if v := strings.TrimSpace(c.FormValue("retention")); v != "" {
 		if n, err := strconv.Atoi(v); err == nil && n >= 1 {
 			retention = n
+			hasFormRetention = true
 		}
 	}
-	if backupType == "" || cronExpr == "" {
-		var j struct {
-			Type        string `json:"type"`
-			BackupType  string `json:"backup_type"`
-			Cron        string `json:"cron"`
-			CronExpr    string `json:"cron_expression"`
-			Retention   int    `json:"retention"`
-			VolumeNames string `json:"volume_names"`
-		}
+
+	var j struct {
+		Type            string `json:"type"`
+		BackupType      string `json:"backup_type"`
+		Cron            string `json:"cron"`
+		CronExpr        string `json:"cron_expression"`
+		Retention       int    `json:"retention"`
+		RetentionCount  int    `json:"retention_count"`
+		KeepCount       int    `json:"keep_count"`
+		VolumeNames     string `json:"volume_names"`
+		PauseContainers bool   `json:"pause_containers"`
+	}
+	if len(c.Body()) > 0 {
 		_ = c.BodyParser(&j)
+	}
+	if backupType == "" {
+		backupType = strings.TrimSpace(j.BackupType)
 		if backupType == "" {
-			backupType = strings.TrimSpace(j.BackupType)
-			if backupType == "" {
-				backupType = strings.TrimSpace(j.Type)
-			}
-			if backupType == "" {
-				backupType = "app"
-			}
+			backupType = strings.TrimSpace(j.Type)
 		}
+		if backupType == "" {
+			backupType = "app"
+		}
+	}
+	if cronExpr == "" {
+		cronExpr = strings.TrimSpace(j.Cron)
 		if cronExpr == "" {
-			cronExpr = strings.TrimSpace(j.Cron)
-			if cronExpr == "" {
-				cronExpr = strings.TrimSpace(j.CronExpr)
-			}
+			cronExpr = strings.TrimSpace(j.CronExpr)
 		}
-		if rawVolNames == "" && j.VolumeNames != "" {
-			rawVolNames = j.VolumeNames
-		}
+	}
+	if rawVolNames == "" && j.VolumeNames != "" {
+		rawVolNames = j.VolumeNames
+	}
+	if !hasFormRetention {
 		if j.Retention >= 1 {
 			retention = j.Retention
+		} else if j.RetentionCount >= 1 {
+			retention = j.RetentionCount
+		} else if j.KeepCount >= 1 {
+			retention = j.KeepCount
 		}
 	}
+	if !pauseContainers && j.PauseContainers {
+		pauseContainers = true
+	}
+
 	if !validBackupType(backupType) {
 		return c.Status(400).JSON(fiber.Map{"error": "type must be 'volume', 'app' or 'full'"})
 	}
-	if msg := p.phpBackupTypeError(c.UserContext(), c.Params("id"), backupType); msg != "" {
+	if msg := p.phpBackupTypeError(c.UserContext(), app.ID, backupType); msg != "" {
 		return c.Status(400).JSON(fiber.Map{"error": msg})
 	}
 	volumeField, err := normalizeScheduleVolumeField(backupType, rawVolNames)
@@ -790,7 +858,7 @@ func (p *Panel) AppBackupScheduleCreate(c *fiber.Ctx) error {
 		return c.Status(400).JSON(fiber.Map{"error": "invalid cron expression"})
 	}
 
-	dest, err := p.DB.GetBackupDestination(c.UserContext(), int64(destID))
+	dest, err := p.DB.GetBackupDestination(c.UserContext(), destID)
 	if err != nil {
 		return c.Status(404).JSON(fiber.Map{"error": "destination not found"})
 	}
@@ -798,9 +866,7 @@ func (p *Panel) AppBackupScheduleCreate(c *fiber.Ctx) error {
 		return c.Status(403).JSON(fiber.Map{"error": "forbidden"})
 	}
 
-	pauseContainers := c.FormValue("pause_containers") == "on" || c.FormValue("pause_containers") == "1"
-
-	id, err := p.DB.CreateBackupSchedule(c.UserContext(), app.ID, int64(destID), backupType, volumeField, cronExpr, retention, pauseContainers)
+	id, err := p.DB.CreateBackupSchedule(c.UserContext(), app.ID, dest.ID, backupType, volumeField, cronExpr, retention, pauseContainers)
 	if err != nil {
 		return c.Status(500).JSON(fiber.Map{"error": err.Error()})
 	}
@@ -1075,7 +1141,7 @@ func (p *Panel) AppBackupDriveLink(c *fiber.Ctx) error {
 
 	link, err := rclone.GetGoogleDriveFileLink(c.UserContext(), configMap["client_id"], configMap["client_secret"], configMap["token"], configMap["folder_id"], history.RemotePath)
 	if err != nil || link == "" {
-		link, err = rclone.SearchGoogleDriveFile(c.UserContext(), configMap["token"], configMap["folder_id"], history.RemotePath)
+		link, err = rclone.SearchGoogleDriveFileWithClient(c.UserContext(), configMap["client_id"], configMap["client_secret"], configMap["token"], configMap["folder_id"], history.RemotePath)
 	}
 	if err != nil || link == "" {
 		return c.Status(500).JSON(fiber.Map{"error": "failed to resolve Google Drive file URL"})

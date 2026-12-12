@@ -17,6 +17,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"panel/internal/db"
@@ -888,6 +889,11 @@ func (p *Panel) GitHubWebhook(c *fiber.Ctx) error {
 func (p *Panel) triggerWebhookDeploy(app db.App, appID string) {
 	go func() {
 		bg := context.Background()
+		v, _ := p.ComposeMu.LoadOrStore(appID, &sync.Mutex{})
+		mu := v.(*sync.Mutex)
+		mu.Lock()
+		defer mu.Unlock()
+
 		gitOut, err := p.SyncGitAppSource(bg, appID)
 		if err != nil {
 			_ = p.DB.InsertDeployLog(bg, appID, "Webhook sync", false, err.Error())
@@ -910,7 +916,9 @@ func (p *Panel) triggerWebhookDeploy(app db.App, appID string) {
 			_ = p.DB.InsertDeployLog(bg, appID, "Webhook deploy", false, err.Error())
 			return
 		}
-		_, _ = p.StartComposeJob(appID, project, paths, "Webhook redeploy", dockerx.ComposePullUp, gitPreamble)
+		if _, serr := p.StartComposeJob(appID, project, paths, "Webhook redeploy", dockerx.ComposePullUp, gitPreamble); serr != nil {
+			_ = p.DB.InsertDeployLog(bg, appID, "Webhook deploy", false, serr.Error())
+		}
 	}()
 }
 

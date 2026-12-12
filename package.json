@@ -1,7 +1,7 @@
 {
   "name": "nextdeploy",
   "private": true,
-  "version": "2.9.11",
+  "version": "2.9.12",
   "repository": {
     "type": "git",
     "url": "https://github.com/masudranaxpert/NextDeploy.git"
@@ -13,7 +13,8 @@
     "build:css": "vite build",
     "preview": "vite preview",
     "clean": "rm -rf dist server.js",
-    "lint": "tsc --noEmit"
+    "lint": "tsc --noEmit",
+    "test": "vitest run"
   },
   "dependencies": {
     "@assistant-ui/react": "^0.15.32",
@@ -35,13 +36,18 @@
     "vite": "^8.3.0"
   },
   "devDependencies": {
+    "@testing-library/dom": "^10.4.2",
+    "@testing-library/jest-dom": "^8.0.0",
+    "@testing-library/react": "^16.3.3",
     "@types/node": "^22.14.0",
     "@types/react": "^19.3.0",
     "@types/react-dom": "^19.3.0",
     "autoprefixer": "^10.4.21",
     "esbuild": "^0.25.0",
+    "jsdom": "^31.2.0",
     "tailwindcss": "^4.3.3",
     "tsx": "^4.21.0",
-    "typescript": "^7.0.2"
+    "typescript": "^7.0.2",
+    "vitest": "^5.1.2"
   }
 }

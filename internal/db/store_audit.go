@@ -46,7 +46,7 @@ func scanAuditRows(rows interface {
 }
 
 func (s *Store) ListAuditLogs(ctx context.Context, limit, offset int) ([]AuditLog, error) {
-	rows, err := s.db.QueryContext(ctx, auditSelect+` ORDER BY a.created_at DESC LIMIT ? OFFSET ?`, limit, offset)
+	rows, err := s.reader().QueryContext(ctx, auditSelect+` ORDER BY a.created_at DESC LIMIT ? OFFSET ?`, limit, offset)
 	if err != nil {
 		return nil, err
 	}
@@ -56,7 +56,7 @@ func (s *Store) ListAuditLogs(ctx context.Context, limit, offset int) ([]AuditLo
 
 func (s *Store) CountAuditLogs(ctx context.Context) (int, error) {
 	var count int
-	err := s.db.QueryRowContext(ctx, "SELECT COUNT(*) FROM audit_logs").Scan(&count)
+	err := s.reader().QueryRowContext(ctx, "SELECT COUNT(*) FROM audit_logs").Scan(&count)
 	return count, err
 }
 
@@ -86,7 +86,7 @@ func auditScope(userID int64, appIDs []string) (string, []interface{}) {
 func (s *Store) ListAuditLogsForUser(ctx context.Context, userID int64, appIDs []string, limit, offset int) ([]AuditLog, error) {
 	where, args := auditScope(userID, appIDs)
 	args = append(args, limit, offset)
-	rows, err := s.db.QueryContext(ctx, auditSelect+` WHERE `+where+` ORDER BY a.created_at DESC LIMIT ? OFFSET ?`, args...)
+	rows, err := s.reader().QueryContext(ctx, auditSelect+` WHERE `+where+` ORDER BY a.created_at DESC LIMIT ? OFFSET ?`, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -97,6 +97,6 @@ func (s *Store) ListAuditLogsForUser(ctx context.Context, userID int64, appIDs [
 func (s *Store) CountAuditLogsForUser(ctx context.Context, userID int64, appIDs []string) (int, error) {
 	where, args := auditScope(userID, appIDs)
 	var n int
-	err := s.db.QueryRowContext(ctx, "SELECT COUNT(*) FROM audit_logs a WHERE "+where, args...).Scan(&n)
+	err := s.reader().QueryRowContext(ctx, "SELECT COUNT(*) FROM audit_logs a WHERE "+where, args...).Scan(&n)
 	return n, err
 }

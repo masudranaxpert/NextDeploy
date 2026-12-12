@@ -72,6 +72,11 @@ func requireAdminRole(cl *client.Client, cmdName string) error {
 // RunQuota displays the authenticated user's resource limits and usage.
 // Usage: nd quota [--json]
 func RunQuota(cl *client.Client, args []string) error {
+	if HasHelpOption(args) {
+		fmt.Println("Usage: nd quota [--json]")
+		fmt.Println("\nDisplay the authenticated user's resource limits and usage.")
+		return nil
+	}
 	jsonOut, _ := extractJSONFlag(args)
 	p, _, _, err := fetchWhoami(cl)
 	if err != nil {

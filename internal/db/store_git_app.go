@@ -11,7 +11,7 @@ func (s *Store) GetAppGitConfig(ctx context.Context, appID string) (AppGitConfig
 	var g AppGitConfig
 	var auto, paused int
 	var created, updated string
-	err := s.db.QueryRowContext(ctx, `
+	err := s.reader().QueryRowContext(ctx, `
 SELECT app_id, COALESCE(git_provider_id,0), provider, repo_url, repo_full_name, branch, auth_mode, token,
        app_git_id, installation_id, private_key_pem, webhook_secret, auto_deploy,
        COALESCE(sync_paused,0), last_deploy_ref, created_at, updated_at
@@ -86,7 +86,7 @@ func (s *Store) DeleteAppGitConfig(ctx context.Context, appID string) error {
 }
 
 func (s *Store) ListGitApps(ctx context.Context) ([]AppGitConfig, error) {
-	rows, err := s.db.QueryContext(ctx, `
+	rows, err := s.reader().QueryContext(ctx, `
 SELECT app_id, COALESCE(git_provider_id,0), provider, repo_url, repo_full_name, branch, auth_mode, token,
        app_git_id, installation_id, private_key_pem, webhook_secret, auto_deploy,
        COALESCE(sync_paused,0), last_deploy_ref, created_at, updated_at
@@ -161,7 +161,7 @@ func (s *Store) ListWebhookDeliveries(ctx context.Context, limit int) ([]Webhook
 	} else if limit > 500 {
 		limit = 500
 	}
-	rows, err := s.db.QueryContext(ctx,
+	rows, err := s.reader().QueryContext(ctx,
 		`SELECT w.app_id, w.delivery_id, w.provider,
 		        COALESCE(NULLIF(w.repo, ''), NULLIF(g.repo_full_name, ''), NULLIF(g.repo_url, ''), NULLIF(a.name, ''), '') AS repo,
 		        w.event, w.sha, w.status, w.latency, w.created_at

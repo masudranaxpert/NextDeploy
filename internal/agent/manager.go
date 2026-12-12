@@ -2,6 +2,8 @@ package agent
 
 import (
 	"context"
+	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -93,6 +95,26 @@ type Manager struct {
 	// Pending multi-question "ask" dialogs
 	pendingAsks map[string]chan []omprpc.AskAnswer
 
+	// Pending HTML form dialogs (omp v19.5.1+ ui.formDialog / ask tool)
+	pendingForms map[string]chan map[string]json.RawMessage
+
+	// Live in-memory turn snapshot so page reloads/reconnects never lose streaming state
+	liveMu            sync.RWMutex
+	activeSessionPath string
+	activeSessionID   string
+	liveActive        bool
+	liveStartedAt     int64
+	liveMsgs          []HistoryMessage
+	liveQueue         QueueSnapshot
+	pendingApproval   *ApprovalRequest
+	pendingInputUI    *PendingInputState
+	pendingAskUI      *PendingAskState
+	pendingFormUI     *PendingFormRequest
+
+	promptGen      atomic.Uint64
+	promptCancelMu sync.Mutex
+	promptCancel   context.CancelFunc
+
 	// OMP available slash commands
 	availableCommands []omprpc.AvailableSlashCommand
 
@@ -139,6 +161,8 @@ func NewManager(database *db.Store, phpMgr *phphosting.Manager, root string) *Ma
 		confirmations: make(map[string]chan bool),
 		pendingInputs: make(map[string]chan string),
 		pendingAsks:   make(map[string]chan []omprpc.AskAnswer),
+		pendingForms:  make(map[string]chan map[string]json.RawMessage),
+		liveQueue:     QueueSnapshot{Steering: []string{}, FollowUp: []string{}},
 		titleState:    make(map[string]*titleInfo),
 		subscribers:   make(map[chan AgentEvent]struct{}),
 		cwdKind:       "root",
@@ -232,7 +256,9 @@ func (m *Manager) Subscribe() (chan AgentEvent, func()) {
 func (m *Manager) broadcast(ev AgentEvent) {
 	ev.Timestamp = time.Now().UnixMilli()
 	critical := ev.Type == "approval_required" || ev.Type == "agent_end" || ev.Type == "error" ||
-		ev.Type == "oauth_open_url" || ev.Type == "oauth_input_required"
+		ev.Type == "oauth_open_url" || ev.Type == "oauth_input_required" ||
+		ev.Type == "ui_form" || ev.Type == "ui_ask" || ev.Type == "ui_select" ||
+		ev.Type == "ui_editor" || ev.Type == "ui_cancel" || ev.Type == "queue_update"
 	m.subMu.RLock()
 	defer m.subMu.RUnlock()
 	for ch := range m.subscribers {
@@ -328,8 +354,9 @@ func (m *Manager) EnsureStarted(ctx context.Context) (*omprpc.Client, error) {
 		return nil, fmt.Errorf("agent: failed to start omp rpc: %w", err)
 	}
 
-	// Surface subagent progress and apply persisted engine toggles.
+	// Surface subagent progress, enable native ask dialogs, and apply persisted engine toggles.
 	_, _ = client.SetSubagentSubscription(ctx, omprpc.SetSubagentSubscriptionCommand{Level: omprpc.SubagentSubscriptionLevelProgress})
+	_, _ = client.SetAskDialog(ctx, omprpc.SetAskDialogCommand{Enabled: true})
 	if m.DB != nil {
 		if v := m.DB.GetSetting(ctx, "ai_fast_mode"); v != "" {
 			_, _ = client.SetFastMode(ctx, omprpc.SetFastModeCommand{Enabled: v == "1"})
@@ -351,7 +378,7 @@ func (m *Manager) EnsureStarted(ctx context.Context) (*omprpc.Client, error) {
 		thinkingLevel := m.DB.GetSetting(ctx, "ai_thinking_level")
 		if thinkingLevel != "" {
 			_ = client.SetThinkingLevel(ctx, omprpc.SetThinkingLevelCommand{
-				Level: omprpc.ThinkingLevel(thinkingLevel),
+				Level: omprpc.ConfiguredThinkingLevel(thinkingLevel),
 			})
 		}
 	}
@@ -383,19 +410,57 @@ func (m *Manager) processEvents(client *omprpc.Client) {
 	for frame := range client.Frames() {
 		m.touch()
 		switch v := frame.Value.(type) {
+		case omprpc.MessageStartEvent:
+			switch msg := v.Message.Value.(type) {
+			case omprpc.UserMessage:
+				if msg.Synthetic == nil || !*msg.Synthetic {
+					text, imgs := extractUserMessageParts(msg)
+					if um, emitted := m.recordLiveUserDelivered(text, imgs, int64(msg.Timestamp)); emitted {
+						m.broadcast(AgentEvent{
+							Type:      "user_message",
+							MessageID: um.ID,
+							Delta:     um.Content,
+							Data: map[string]any{
+								"images":    um.Images,
+								"timestamp": um.Timestamp,
+							},
+						})
+					}
+				}
+			case omprpc.AssistantMessage:
+				if am, opened := m.recordLiveAssistantStart(); opened {
+					m.broadcast(AgentEvent{
+						Type:      "assistant_start",
+						MessageID: am.ID,
+					})
+				}
+			}
+
+		case omprpc.QueueUpdateEvent:
+			q := normalizeQueue(QueueSnapshot{
+				Steering:    v.Steering,
+				FollowUp:    v.FollowUp,
+				LiveSteered: v.LiveSteered,
+			})
+			m.recordLiveQueue(q)
+			m.broadcast(AgentEvent{Type: "queue_update", Data: q})
+
 		case omprpc.MessageUpdateEvent:
 			m.handleMessageUpdate(v)
 
 		case omprpc.ToolExecutionStartEvent:
+			intent := derefStr(v.Intent)
+			m.recordLiveToolStart(v.ToolCallID, v.ToolName, string(v.Args), intent)
 			m.broadcast(AgentEvent{
 				Type:       "tool_start",
 				ToolCallID: v.ToolCallID,
 				ToolName:   v.ToolName,
 				ToolArgs:   string(v.Args),
-				Intent:     derefStr(v.Intent),
+				Intent:     intent,
 			})
 
 		case omprpc.ToolExecutionUpdateEvent:
+			m.recordLiveToolUpdate(v.ToolCallID, string(v.PartialResult))
 			m.broadcast(AgentEvent{
 				Type:       "tool_update",
 				ToolCallID: v.ToolCallID,
@@ -404,12 +469,14 @@ func (m *Manager) processEvents(client *omprpc.Client) {
 			})
 
 		case omprpc.ToolExecutionEndEvent:
+			isErr := v.IsError != nil && *v.IsError
+			m.recordLiveToolEnd(v.ToolCallID, v.ToolName, string(v.Result), isErr)
 			m.broadcast(AgentEvent{
 				Type:       "tool_end",
 				ToolCallID: v.ToolCallID,
 				ToolName:   v.ToolName,
 				Result:     string(v.Result),
-				IsError:    v.IsError != nil && *v.IsError,
+				IsError:    isErr,
 			})
 			if strings.Contains(strings.ToLower(v.ToolName), "todo") {
 				go m.pushState(client)
@@ -436,6 +503,7 @@ func (m *Manager) processEvents(client *omprpc.Client) {
 		case omprpc.PromptResultEvent:
 			if !v.AgentInvoked || v.Status != omprpc.PromptStatusCompleted {
 				m.activePrompt.Store(false)
+				m.clearLiveTurn()
 			}
 			if v.ID != nil && m.finishRename(*v.ID) {
 				break // our own internal /rename, nothing for the UI to show
@@ -451,6 +519,7 @@ func (m *Manager) processEvents(client *omprpc.Client) {
 			// isTerminal:false means async delivery will resume the session.
 			if v.IsTerminal == nil || *v.IsTerminal {
 				m.activePrompt.Store(false)
+				m.clearLiveTurn()
 				m.broadcast(AgentEvent{Type: "agent_end"})
 				go m.nameSession(client)
 				go m.pushState(client)
@@ -519,6 +588,8 @@ func (m *Manager) processEvents(client *omprpc.Client) {
 	m.mu.RUnlock()
 	if crashed {
 		m.activePrompt.Store(false)
+		m.clearLiveTurn()
+		m.cancelAllPendingUI()
 		m.broadcast(AgentEvent{Type: "engine_exit"})
 	}
 }
@@ -531,6 +602,15 @@ func (m *Manager) pushState(client *omprpc.Client) {
 	if err != nil {
 		return
 	}
+	sessionPath := derefStr(st.SessionFile)
+	m.setActiveSession(sessionPath, st.SessionID)
+	q := normalizeQueue(QueueSnapshot{
+		Steering:    st.QueuedMessages.Steering,
+		FollowUp:    st.QueuedMessages.FollowUp,
+		LiveSteered: st.QueuedMessages.LiveSteered,
+	})
+	m.recordLiveQueue(q)
+
 	data := map[string]any{
 		"isStreaming":  st.IsStreaming,
 		"isCompacting": st.IsCompacting,
@@ -539,12 +619,17 @@ func (m *Manager) pushState(client *omprpc.Client) {
 		"todoPhases":   st.TodoPhases,
 		"contextUsage": st.ContextUsage,
 		"queued":       st.QueuedMessageCount,
+		"queue":        q,
+		"sessionPath":  sessionPath,
+		"sessionId":    st.SessionID,
 	}
 	if st.Model != nil {
 		data["model"] = st.Model.ID
 		data["provider"] = st.Model.Provider
 	}
-	if st.ThinkingLevel != nil {
+	if st.ConfiguredThinkingLevel != nil {
+		data["thinkingLevel"] = string(*st.ConfiguredThinkingLevel)
+	} else if st.ThinkingLevel != nil {
 		data["thinkingLevel"] = string(*st.ThinkingLevel)
 	}
 	m.broadcast(AgentEvent{Type: "state", Data: data})
@@ -553,11 +638,22 @@ func (m *Manager) pushState(client *omprpc.Client) {
 func (m *Manager) handleMessageUpdate(v omprpc.MessageUpdateEvent) {
 	switch ev := v.AssistantMessageEvent.Value.(type) {
 	case omprpc.AssistantTextDeltaEvent:
+		m.recordLiveTextDelta(ev.Delta)
 		m.broadcast(AgentEvent{Type: "text_delta", Delta: ev.Delta})
 	case omprpc.AssistantThinkingDeltaEvent:
+		m.recordLiveThinkingDelta(ev.Delta)
 		m.broadcast(AgentEvent{Type: "thinking_delta", Delta: ev.Delta})
 	case omprpc.AssistantErrorEvent:
 		msg := derefStr(ev.Error.ErrorMessage)
+		if string(ev.Reason) == "aborted" {
+			m.recordLiveAssistantNote("_Stopped._")
+		} else {
+			errText := msg
+			if errText == "" {
+				errText = "the model request failed"
+			}
+			m.recordLiveAssistantNote("_Error: " + errText + "_")
+		}
 		m.broadcast(AgentEvent{Type: "assistant_error", Level: string(ev.Reason), Delta: msg})
 	}
 }
@@ -581,26 +677,29 @@ func (m *Manager) handleExtensionUI(client *omprpc.Client, req omprpc.ExtensionU
 		m.confirmations[ui.ID] = ch
 		m.mu.Unlock()
 
+		appr := &ApprovalRequest{
+			ID:      ui.ID,
+			Title:   ui.Title,
+			Message: ui.Message,
+		}
+		m.setPendingApproval(appr)
 		m.broadcast(AgentEvent{
-			Type: "approval_required",
-			Approval: &ApprovalRequest{
-				ID:      ui.ID,
-				Title:   ui.Title,
-				Message: ui.Message,
-			},
+			Type:      "approval_required",
+			Approval:  appr,
 			Timestamp: time.Now().UnixMilli(),
 		})
 
 		go func(id string, c chan bool) {
 			select {
-			case approved := <-c:
-				_ = client.Send(omprpc.ConfirmUiResponse{ID: id, Confirmed: approved})
+			case approved, ok := <-c:
+				_ = client.Send(omprpc.ConfirmUiResponse{ID: id, Confirmed: ok && approved})
 			case <-time.After(5 * time.Minute):
 				_ = client.Send(omprpc.ConfirmUiResponse{ID: id, Confirmed: false})
 			}
 			m.mu.Lock()
 			delete(m.confirmations, id)
 			m.mu.Unlock()
+			m.clearPendingApproval(id)
 		}(ui.ID, ch)
 
 	case omprpc.OpenUrlUiRequest:
@@ -647,11 +746,23 @@ func (m *Manager) handleExtensionUI(client *omprpc.Client, req omprpc.ExtensionU
 		m.mu.Lock()
 		m.pendingInputs[ui.ID] = ch
 		m.mu.Unlock()
+		isApproval := ui.Approval != nil && *ui.Approval
+		m.setPendingInput(&PendingInputState{
+			ID:       ui.ID,
+			Kind:     "select",
+			Title:    ui.Title,
+			Options:  ui.Options,
+			Approval: isApproval,
+		})
 		m.broadcast(AgentEvent{
 			Type:  "ui_select",
 			Token: ui.ID,
 			Delta: ui.Title,
-			Data:  map[string]any{"options": ui.Options, "details": ui.OptionDetails},
+			Data: map[string]any{
+				"options":  ui.Options,
+				"details":  ui.OptionDetails,
+				"approval": isApproval,
+			},
 		})
 		m.awaitInput(client, ui.ID, ch, ui.Timeout)
 
@@ -664,6 +775,12 @@ func (m *Manager) handleExtensionUI(client *omprpc.Client, req omprpc.ExtensionU
 		if ui.Prefill != nil {
 			prefill = *ui.Prefill
 		}
+		m.setPendingInput(&PendingInputState{
+			ID:      ui.ID,
+			Kind:    "editor",
+			Title:   ui.Title,
+			Prefill: prefill,
+		})
 		m.broadcast(AgentEvent{Type: "ui_editor", Token: ui.ID, Delta: ui.Title, Placeholder: prefill})
 		m.awaitInput(client, ui.ID, ch, nil)
 
@@ -672,6 +789,7 @@ func (m *Manager) handleExtensionUI(client *omprpc.Client, req omprpc.ExtensionU
 		m.mu.Lock()
 		m.pendingAsks[ui.ID] = ch
 		m.mu.Unlock()
+		m.setPendingAsk(&PendingAskState{ID: ui.ID, Questions: ui.Questions})
 		m.broadcast(AgentEvent{Type: "ui_ask", Token: ui.ID, Data: map[string]any{"questions": ui.Questions}})
 		d := 10 * time.Minute
 		if ui.Timeout != nil && *ui.Timeout > 0 {
@@ -679,8 +797,8 @@ func (m *Manager) handleExtensionUI(client *omprpc.Client, req omprpc.ExtensionU
 		}
 		go func(id string) {
 			select {
-			case answers := <-ch:
-				if answers != nil {
+			case answers, ok := <-ch:
+				if ok && answers != nil {
 					_ = client.Send(omprpc.AnswersUiResponse{ID: id, Answers: answers})
 				} else {
 					_ = client.Send(omprpc.CancelUiResponse{ID: id})
@@ -691,7 +809,36 @@ func (m *Manager) handleExtensionUI(client *omprpc.Client, req omprpc.ExtensionU
 			m.mu.Lock()
 			delete(m.pendingAsks, id)
 			m.mu.Unlock()
+			m.clearPendingAsk(id)
 		}(ui.ID)
+
+	case omprpc.FormUiRequest:
+		ch := make(chan map[string]json.RawMessage, 1)
+		m.mu.Lock()
+		m.pendingForms[ui.ID] = ch
+		m.mu.Unlock()
+		m.setPendingForm(&PendingFormRequest{ID: ui.ID, HTML: ui.HTML})
+		m.broadcast(AgentEvent{Type: "ui_form", Token: ui.ID, Data: map[string]any{"html": ui.HTML}})
+		d := 10 * time.Minute
+		if ui.Timeout != nil && *ui.Timeout > 0 {
+			d = time.Duration(*ui.Timeout) * time.Millisecond
+		}
+		go func(id string, c chan map[string]json.RawMessage) {
+			select {
+			case data, ok := <-c:
+				if ok && data != nil {
+					_ = client.Send(omprpc.DataUiResponse{ID: id, Data: data})
+				} else {
+					_ = client.Send(omprpc.CancelUiResponse{ID: id})
+				}
+			case <-time.After(d):
+				_ = client.Send(omprpc.CancelUiResponse{ID: id, TimedOut: omprpc.Ptr(true)})
+			}
+			m.mu.Lock()
+			delete(m.pendingForms, id)
+			m.mu.Unlock()
+			m.clearPendingForm(id)
+		}(ui.ID, ch)
 
 	case omprpc.SetTitleUiRequest:
 		m.broadcast(AgentEvent{Type: "session_info", Delta: ui.Title})
@@ -707,14 +854,16 @@ func (m *Manager) handleExtensionUI(client *omprpc.Client, req omprpc.ExtensionU
 		m.mu.Lock()
 		delete(m.pendingInputs, ui.TargetID)
 		delete(m.pendingAsks, ui.TargetID)
+		delete(m.pendingForms, ui.TargetID)
 		delete(m.confirmations, ui.TargetID)
 		m.mu.Unlock()
+		m.clearPendingUIByID(ui.TargetID)
 		m.broadcast(AgentEvent{Type: "ui_cancel", Token: ui.TargetID})
 	}
 }
 
 // awaitInput waits for the user's reply to a pending extension UI request and
-// forwards it (or a cancellation on timeout) back to omp.
+// forwards it (or a cancellation on timeout/abort) back to omp.
 func (m *Manager) awaitInput(client *omprpc.Client, id string, ch chan string, timeoutMs *int64) {
 	d := 10 * time.Minute
 	if timeoutMs != nil && *timeoutMs > 0 {
@@ -722,14 +871,19 @@ func (m *Manager) awaitInput(client *omprpc.Client, id string, ch chan string, t
 	}
 	go func() {
 		select {
-		case val := <-ch:
-			_ = client.Send(omprpc.ValueUiResponse{ID: id, Value: val})
+		case val, ok := <-ch:
+			if ok {
+				_ = client.Send(omprpc.ValueUiResponse{ID: id, Value: val})
+			} else {
+				_ = client.Send(omprpc.CancelUiResponse{ID: id})
+			}
 		case <-time.After(d):
 			_ = client.Send(omprpc.CancelUiResponse{ID: id, TimedOut: omprpc.Ptr(true)})
 		}
 		m.mu.Lock()
 		delete(m.pendingInputs, id)
 		m.mu.Unlock()
+		m.clearPendingInput(id)
 	}()
 }
 
@@ -737,12 +891,16 @@ func (m *Manager) awaitInput(client *omprpc.Client, id string, ch chan string, t
 func (m *Manager) SubmitInput(id string, value string) bool {
 	m.mu.Lock()
 	ch, exists := m.pendingInputs[id]
+	if exists {
+		delete(m.pendingInputs, id)
+	}
 	m.mu.Unlock()
 	if !exists {
 		return false
 	}
 	select {
 	case ch <- value:
+		m.clearPendingInput(id)
 		return true
 	default:
 		return false
@@ -761,6 +919,7 @@ func (m *Manager) ConfirmApproval(id string, confirmed bool) bool {
 	if ok {
 		select {
 		case ch <- confirmed:
+			m.clearPendingApproval(id)
 			return true
 		default:
 		}
@@ -771,9 +930,24 @@ func (m *Manager) ConfirmApproval(id string, confirmed bool) bool {
 // SendPrompt feeds a task into the active omp RPC agent. While a turn is
 // streaming the message is delivered as a steering message instead.
 func (m *Manager) SendPrompt(ctx context.Context, message string, images []omprpc.ImageContent) error {
-	client, err := m.EnsureStarted(ctx)
+	pCtx, cancel := context.WithCancel(ctx)
+	m.promptCancelMu.Lock()
+	m.promptCancel = cancel
+	m.promptCancelMu.Unlock()
+	defer func() {
+		cancel()
+		m.promptCancelMu.Lock()
+		m.promptCancel = nil
+		m.promptCancelMu.Unlock()
+	}()
+
+	gen := m.promptGen.Add(1)
+
+	client, err := m.EnsureStarted(pCtx)
 	if err != nil {
-		m.broadcast(AgentEvent{Type: "error", Delta: err.Error()})
+		if m.promptGen.Load() == gen {
+			m.broadcast(AgentEvent{Type: "error", Delta: err.Error()})
+		}
 		return err
 	}
 
@@ -785,27 +959,68 @@ func (m *Manager) SendPrompt(ctx context.Context, message string, images []omprp
 	cmd := omprpc.PromptCommand{Message: message, Images: images}
 	if m.activePrompt.Swap(true) {
 		cmd.StreamingBehavior = omprpc.Ptr(omprpc.StreamingBehaviorSteer)
+	} else {
+		m.beginLiveTurn(message, images)
+		if m.LiveSnapshot().SessionPath == "" {
+			if st, serr := client.GetState(pCtx); serr == nil {
+				m.setActiveSession(derefStr(st.SessionFile), st.SessionID)
+			}
+		}
 	}
 	reqID := fmt.Sprintf("p_%d", time.Now().UnixNano())
-	if _, err = client.Prompt(omprpc.WithRequestID(ctx, reqID), cmd); err != nil {
-		m.activePrompt.Store(false)
-		m.broadcast(AgentEvent{Type: "error", Delta: err.Error()})
+	if _, err = client.Prompt(omprpc.WithRequestID(pCtx, reqID), cmd); err != nil {
+		if m.promptGen.Load() == gen {
+			m.activePrompt.Store(false)
+			m.clearLiveTurn()
+			m.broadcast(AgentEvent{Type: "error", Delta: err.Error()})
+		}
 		return fmt.Errorf("agent: prompt failed: %w", err)
 	}
 	return nil
 }
 
-// Abort cancels the active agent turn.
-func (m *Manager) Abort(ctx context.Context) error {
+// Abort cancels the active agent turn, unblocks any open dialogs/approvals, and
+// withdraws pending queued messages via abort_and_restore_queue so omp does not
+// immediately restart a new turn from stale steers.
+func (m *Manager) Abort(ctx context.Context) (*omprpc.AbortAndRestoreQueueResult, error) {
+	m.promptGen.Add(1)
+	m.promptCancelMu.Lock()
+	cancel := m.promptCancel
+	m.promptCancelMu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+
+	m.cancelAllPendingUI()
+
 	m.mu.RLock()
 	client := m.client
 	m.mu.RUnlock()
 
+	var restored *omprpc.AbortAndRestoreQueueResult
 	if client != nil {
-		m.activePrompt.Store(false)
-		return client.Abort(ctx)
+		res, err := client.AbortAndRestoreQueue(ctx)
+		if err != nil {
+			var cmdErr *omprpc.CommandError
+			if errors.As(err, &cmdErr) {
+				err = client.Abort(ctx)
+			}
+			if err != nil {
+				return nil, err
+			}
+		} else {
+			restored = &res
+		}
 	}
-	return nil
+
+	m.activePrompt.Store(false)
+	m.clearLiveTurn()
+	m.broadcast(AgentEvent{
+		Type: "queue_update",
+		Data: QueueSnapshot{Steering: []string{}, FollowUp: []string{}},
+	})
+	m.broadcast(AgentEvent{Type: "agent_end"})
+	return restored, nil
 }
 
 // GetStatus returns the operational state of the agent engine.
@@ -816,13 +1031,17 @@ func (m *Manager) GetStatus() map[string]any {
 	needsLogin := m.needsLogin
 	m.mu.RUnlock()
 	binPath, _ := m.binary()
+	snap := m.LiveSnapshot()
 
 	return map[string]any{
-		"running":      running,
-		"autonomyMode": string(mode),
-		"active":       m.activePrompt.Load(),
-		"binaryPath":   binPath,
-		"needsLogin":   needsLogin,
+		"running":           running,
+		"autonomyMode":      string(mode),
+		"active":            m.activePrompt.Load(),
+		"binaryPath":        binPath,
+		"needsLogin":        needsLogin,
+		"activeSessionPath": snap.SessionPath,
+		"activeSessionId":   snap.SessionID,
+		"queue":             snap.Queue,
 	}
 }
 
@@ -1110,8 +1329,12 @@ func (m *Manager) runCLILoginStream(ctx context.Context, r io.Reader, w io.Write
 				})
 
 				var answer string
+				var open bool
 				select {
-				case answer = <-ch:
+				case answer, open = <-ch:
+					if !open {
+						return context.Canceled
+					}
 				case <-ctx.Done():
 					m.mu.Lock()
 					delete(m.pendingInputs, token)
@@ -1160,7 +1383,7 @@ func (m *Manager) SetThinkingLevel(ctx context.Context, level string) error {
 		return err
 	}
 	return client.SetThinkingLevel(ctx, omprpc.SetThinkingLevelCommand{
-		Level: omprpc.ThinkingLevel(level),
+		Level: omprpc.ConfiguredThinkingLevel(level),
 	})
 }
 
@@ -1204,6 +1427,8 @@ func (m *Manager) GetAvailableCommands(ctx context.Context) []omprpc.AvailableSl
 
 // Close gracefully stops the omp subprocess.
 func (m *Manager) Close() error {
+	m.cancelAllPendingUI()
+	m.clearLiveTurn()
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	var err error
@@ -1284,8 +1509,13 @@ func (m *Manager) SubmitAnswers(id string, answers []omprpc.AskAnswer) bool {
 	if !ok {
 		return false
 	}
-	ch <- answers
-	return true
+	select {
+	case ch <- answers:
+		m.clearPendingAsk(id)
+		return true
+	default:
+		return false
+	}
 }
 
 // NeedsLogin reports whether omp is running on the placeholder key only.
@@ -1332,7 +1562,7 @@ func (m *Manager) reapIdle() {
 			continue
 		}
 		m.mu.Lock()
-		busy := len(m.confirmations)+len(m.pendingInputs)+len(m.pendingAsks) > 0
+		busy := len(m.confirmations)+len(m.pendingInputs)+len(m.pendingAsks)+len(m.pendingForms) > 0
 		client := m.client
 		m.mu.Unlock()
 		if client == nil || busy {

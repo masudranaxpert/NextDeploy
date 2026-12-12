@@ -103,8 +103,13 @@ func readSessionHeader(path string) (title, id, cwd string, ok bool) {
 // directory, newest first.
 func (m *Manager) ListSessions(ctx context.Context) ([]SessionInfo, error) {
 	current := ""
-	if st, err := m.GetState(ctx); err == nil && st.SessionFile != nil {
+	if snap := m.LiveSnapshot(); snap.SessionPath != "" && m.activePrompt.Load() {
+		current = snap.SessionPath
+	} else if st, err := m.GetState(ctx); err == nil && st.SessionFile != nil {
 		current = *st.SessionFile
+		m.setActiveSession(current, st.SessionID)
+	} else if snap.SessionPath != "" {
+		current = snap.SessionPath
 	}
 
 	var out []SessionInfo
@@ -187,13 +192,13 @@ func (m *Manager) OpenSession(ctx context.Context, path string) error {
 	if err != nil {
 		return err
 	}
-	res, err := c.SwitchSession(ctx, omprpc.SwitchSessionCommand{SessionPath: abs})
+	res, err := c.SwitchSession(ctx, omprpc.SwitchSessionCommand{SessionPath: omprpc.Ptr(abs)})
 	if err != nil && strings.Contains(err.Error(), "restore model") {
 		// The conversation's saved model is gone (login removed, model retired):
 		// keep the history and continue it with the model that is active now.
 		if st, serr := c.GetState(ctx); serr == nil && st.Model != nil {
 			res, err = c.SwitchSession(ctx, omprpc.SwitchSessionCommand{
-				SessionPath: abs,
+				SessionPath: omprpc.Ptr(abs),
 				Provider:    omprpc.Ptr(st.Model.Provider),
 				ModelID:     omprpc.Ptr(st.Model.ID),
 			})
@@ -205,6 +210,8 @@ func (m *Manager) OpenSession(ctx context.Context, path string) error {
 	if res.Cancelled {
 		return fmt.Errorf("switch was cancelled")
 	}
+	m.clearLiveTurn()
+	m.setActiveSession(abs, "")
 	go m.pushState(c)
 	return nil
 }
@@ -216,7 +223,17 @@ func (m *Manager) DeleteSession(ctx context.Context, path string) error {
 	if err != nil {
 		return err
 	}
-	if st, err := m.GetState(ctx); err == nil && st.SessionFile != nil && *st.SessionFile == abs {
+	snap := m.LiveSnapshot()
+	if m.activePrompt.Load() && snap.SessionPath == abs {
+		return fmt.Errorf("agent is busy; stop the current turn first")
+	}
+	isCurrent := snap.SessionPath == abs
+	if !isCurrent && snap.SessionPath == "" {
+		if st, err := m.GetState(ctx); err == nil && st.SessionFile != nil && *st.SessionFile == abs {
+			isCurrent = true
+		}
+	}
+	if isCurrent {
 		if m.activePrompt.Load() {
 			return fmt.Errorf("agent is busy; stop the current turn first")
 		}
@@ -240,6 +257,7 @@ type HistoryToolCall struct {
 	ID      string          `json:"id"`
 	Name    string          `json:"name"`
 	Args    map[string]any  `json:"args,omitempty"`
+	Intent  string          `json:"intent,omitempty"`
 	Result  string          `json:"result,omitempty"`
 	Details json.RawMessage `json:"details,omitempty"`
 	Status  string          `json:"status"`
@@ -298,6 +316,231 @@ func tsOf(raw json.RawMessage) int64 {
 	return 0
 }
 
+// ReadSessionHistory parses any saved .jsonl conversation directly from disk
+// without interacting with or interrupting the live omp RPC process.
+func (m *Manager) ReadSessionHistory(path string) ([]HistoryMessage, error) {
+	abs, err := m.safeSessionPath(path)
+	if err != nil {
+		return nil, err
+	}
+	f, err := os.Open(abs)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+
+	type rawEntry struct {
+		Type      string          `json:"type"`
+		ID        string          `json:"id"`
+		ParentID  string          `json:"parentId"`
+		Timestamp json.RawMessage `json:"timestamp"`
+		Message   json.RawMessage `json:"message"`
+		Summary   string          `json:"summary"`
+		Content   json.RawMessage `json:"content"`
+		Display   bool            `json:"display"`
+	}
+
+	var all []rawEntry
+	byID := make(map[string]rawEntry)
+	hasTree := false
+	lastContentIdx := -1
+
+	r := bufio.NewReaderSize(f, 128<<10)
+	for {
+		line, rerr := r.ReadBytes('\n')
+		trimmed := strings.TrimSpace(string(line))
+		if trimmed != "" {
+			var entry rawEntry
+			if json.Unmarshal([]byte(trimmed), &entry) == nil {
+				if entry.ID != "" {
+					byID[entry.ID] = entry
+				}
+				switch entry.Type {
+				case "message", "compaction", "branch_summary", "custom_message":
+					if entry.ParentID != "" {
+						hasTree = true
+					}
+					lastContentIdx = len(all)
+				}
+				all = append(all, entry)
+			}
+		}
+		if rerr != nil {
+			if rerr == io.EOF {
+				break
+			}
+			return nil, rerr
+		}
+	}
+
+	if lastContentIdx < 0 {
+		return []HistoryMessage{}, nil
+	}
+
+	var selected []rawEntry
+	if hasTree && all[lastContentIdx].ID != "" {
+		visited := make(map[string]bool)
+		cur := all[lastContentIdx]
+		for {
+			switch cur.Type {
+			case "message", "compaction", "branch_summary", "custom_message":
+				selected = append(selected, cur)
+			}
+			if cur.ID != "" {
+				visited[cur.ID] = true
+			}
+			if cur.ParentID == "" || visited[cur.ParentID] {
+				break
+			}
+			parent, ok := byID[cur.ParentID]
+			if !ok {
+				break
+			}
+			cur = parent
+		}
+		for i, j := 0, len(selected)-1; i < j; i, j = i+1, j-1 {
+			selected[i], selected[j] = selected[j], selected[i]
+		}
+	} else {
+		for _, entry := range all {
+			switch entry.Type {
+			case "message", "compaction", "branch_summary", "custom_message":
+				selected = append(selected, entry)
+			}
+		}
+	}
+
+	rawMsgs := make([]json.RawMessage, 0, len(selected))
+	for _, entry := range selected {
+		switch entry.Type {
+		case "message":
+			if len(entry.Message) == 0 {
+				continue
+			}
+			if len(entry.Timestamp) > 0 {
+				var obj map[string]json.RawMessage
+				if json.Unmarshal(entry.Message, &obj) == nil {
+					if _, hasTS := obj["timestamp"]; !hasTS {
+						obj["timestamp"] = entry.Timestamp
+						if patched, perr := json.Marshal(obj); perr == nil {
+							rawMsgs = append(rawMsgs, patched)
+							continue
+						}
+					}
+				}
+			}
+			rawMsgs = append(rawMsgs, entry.Message)
+		case "compaction":
+			b, _ := json.Marshal(map[string]any{
+				"role":      "compactionSummary",
+				"summary":   entry.Summary,
+				"timestamp": entry.Timestamp,
+			})
+			rawMsgs = append(rawMsgs, b)
+		case "branch_summary":
+			b, _ := json.Marshal(map[string]any{
+				"role":      "branchSummary",
+				"summary":   entry.Summary,
+				"timestamp": entry.Timestamp,
+			})
+			rawMsgs = append(rawMsgs, b)
+		case "custom_message":
+			b, _ := json.Marshal(map[string]any{
+				"role":      "custom",
+				"content":   entry.Content,
+				"display":   entry.Display,
+				"timestamp": entry.Timestamp,
+			})
+			rawMsgs = append(rawMsgs, b)
+		}
+	}
+	joined, _ := json.Marshal(map[string]any{"messages": rawMsgs})
+	return mapHistory(joined)
+}
+
+func historyTurnsCompatible(pers, lv HistoryMessage) bool {
+	if pers.Role != lv.Role {
+		return false
+	}
+	switch pers.Role {
+	case "user":
+		if strings.TrimSpace(pers.Content) != strings.TrimSpace(lv.Content) {
+			return false
+		}
+		if strings.TrimSpace(pers.Content) == "" && len(pers.Images) != len(lv.Images) {
+			return false
+		}
+		return true
+	case "assistant":
+		if len(lv.ToolCalls) < len(pers.ToolCalls) {
+			return false
+		}
+		liveIDs := make(map[string]bool, len(lv.ToolCalls))
+		for _, tc := range lv.ToolCalls {
+			if tc.ID != "" {
+				liveIDs[tc.ID] = true
+			}
+		}
+		for _, ptc := range pers.ToolCalls {
+			if ptc.ID != "" && !liveIDs[ptc.ID] {
+				return false
+			}
+		}
+		if pers.Content != "" && (lv.Content == "" || !strings.HasPrefix(lv.Content, pers.Content)) {
+			return false
+		}
+		if pers.Thinking != "" && (lv.Thinking == "" || !strings.HasPrefix(lv.Thinking, pers.Thinking)) {
+			return false
+		}
+		if (pers.Content != "" || pers.Thinking != "" || len(pers.ToolCalls) > 0) &&
+			lv.Content == "" && lv.Thinking == "" && len(lv.ToolCalls) == 0 {
+			return false
+		}
+		return true
+	default:
+		return pers.Kind == lv.Kind && strings.TrimSpace(pers.Content) == strings.TrimSpace(lv.Content)
+	}
+}
+
+func mergeHistoryWithLive(persisted, live []HistoryMessage) []HistoryMessage {
+	if len(live) == 0 {
+		return persisted
+	}
+	maxOverlap := len(persisted)
+	if len(live) < maxOverlap {
+		maxOverlap = len(live)
+	}
+	overlap := 0
+	for k := maxOverlap; k >= 1; k-- {
+		ok := true
+		for i := 0; i < k; i++ {
+			if !historyTurnsCompatible(persisted[len(persisted)-k+i], live[i]) {
+				ok = false
+				break
+			}
+		}
+		if ok {
+			overlap = k
+			break
+		}
+	}
+	mergedLive := cloneHistoryMessages(live)
+	for i := 0; i < overlap; i++ {
+		p := persisted[len(persisted)-overlap+i]
+		if len(mergedLive[i].Attached) == 0 && len(p.Attached) > 0 {
+			mergedLive[i].Attached = append([]string(nil), p.Attached...)
+		}
+		if len(mergedLive[i].Images) == 0 && len(p.Images) > 0 {
+			mergedLive[i].Images = append([]HistoryImage(nil), p.Images...)
+		}
+	}
+	prefixLen := len(persisted) - overlap
+	out := make([]HistoryMessage, 0, prefixLen+len(mergedLive))
+	out = append(out, persisted[:prefixLen]...)
+	out = append(out, mergedLive...)
+	return out
+}
+
 // History returns the live conversation mapped to UI messages: consecutive
 // assistant messages and their tool results collapse into one assistant turn.
 func (m *Manager) History(ctx context.Context) ([]HistoryMessage, error) {
@@ -305,34 +548,39 @@ func (m *Manager) History(ctx context.Context) ([]HistoryMessage, error) {
 	if err != nil {
 		return nil, err
 	}
-	// Page through the history instead of one huge frame: a long conversation
-	// would otherwise exceed the transport's frame limit.
-	var all []json.RawMessage
-	cursor := ""
-	for page := 0; page < 200; page++ {
-		params := map[string]any{"limit": 100}
-		if cursor != "" {
-			params["cursor"] = cursor
+	snap := m.LiveSnapshot()
+	activePath := snap.SessionPath
+	if activePath == "" && !m.activePrompt.Load() {
+		if st, serr := c.GetState(ctx); serr == nil && st.SessionFile != nil {
+			activePath = *st.SessionFile
+			m.setActiveSession(activePath, st.SessionID)
 		}
-		raw, err := c.Call(ctx, "get_messages_page", params, 30*time.Second)
-		if err != nil {
-			return nil, err
-		}
-		var pg struct {
-			Messages   []json.RawMessage `json:"messages"`
-			NextCursor *string           `json:"nextCursor"`
-		}
-		if err := json.Unmarshal(raw, &pg); err != nil {
-			return nil, err
-		}
-		all = append(all, pg.Messages...)
-		if pg.NextCursor == nil || *pg.NextCursor == "" {
-			break
-		}
-		cursor = *pg.NextCursor
 	}
-	joined, _ := json.Marshal(map[string]any{"messages": all})
-	return mapHistory(joined)
+
+	var persisted []HistoryMessage
+	rawMsgs, msgErr := c.GetMessages(ctx)
+	if msgErr == nil {
+		joined, _ := json.Marshal(map[string]any{"messages": rawMsgs})
+		persisted, msgErr = mapHistory(joined)
+	}
+	if msgErr != nil {
+		if activePath != "" {
+			persisted, err = m.ReadSessionHistory(activePath)
+			if err != nil {
+				return nil, err
+			}
+		} else {
+			return nil, msgErr
+		}
+	}
+
+	if snap.Active && len(snap.Messages) > 0 {
+		return mergeHistoryWithLive(persisted, snap.Messages), nil
+	}
+	if persisted == nil {
+		persisted = []HistoryMessage{}
+	}
+	return persisted, nil
 }
 
 func mapHistory(raw json.RawMessage) ([]HistoryMessage, error) {

@@ -81,6 +81,9 @@ func FetchContainerLogsText(ctx context.Context, containerRef string, tailLines 
 		}
 	}
 
+	info, ierr := cli.ContainerInspect(ctx, containerRef)
+	isTTY := ierr == nil && info.Config != nil && info.Config.Tty
+
 	raw, err := cli.ContainerLogs(ctx, containerRef, types.ContainerLogsOptions{
 		ShowStdout: true,
 		ShowStderr: true,
@@ -95,7 +98,12 @@ func FetchContainerLogsText(ctx context.Context, containerRef string, tailLines 
 	defer raw.Close()
 
 	var buf bytes.Buffer
-	if _, err = stdcopy.StdCopy(&buf, &buf, raw); err != nil && !errors.Is(err, io.EOF) {
+	if isTTY {
+		_, err = io.Copy(&buf, raw)
+	} else {
+		_, err = stdcopy.StdCopy(&buf, &buf, raw)
+	}
+	if err != nil && !errors.Is(err, io.EOF) {
 		return buf.String(), err
 	}
 	return buf.String(), nil
@@ -148,6 +156,9 @@ func FollowContainerLogsDemuxed(ctx context.Context, containerRef string, tail s
 		}
 	}
 
+	info, ierr := cli.ContainerInspect(ctx, containerRef)
+	isTTY := ierr == nil && info.Config != nil && info.Config.Tty
+
 	raw, err := cli.ContainerLogs(ctx, containerRef, types.ContainerLogsOptions{
 		ShowStdout: true,
 		ShowStderr: true,
@@ -165,7 +176,12 @@ func FollowContainerLogsDemuxed(ctx context.Context, containerRef string, tail s
 	d.wg.Add(1)
 	go func() {
 		defer d.wg.Done()
-		_, copyErr := stdcopy.StdCopy(pw, pw, raw)
+		var copyErr error
+		if isTTY {
+			_, copyErr = io.Copy(pw, raw)
+		} else {
+			_, copyErr = stdcopy.StdCopy(pw, pw, raw)
+		}
 		d.endRaw()
 		if copyErr != nil && !errors.Is(copyErr, io.EOF) {
 			_ = pw.CloseWithError(copyErr)

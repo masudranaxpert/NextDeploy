@@ -10,7 +10,7 @@ interface CopilotViewProps {
 // composer off-screen instead of scrolling inside the thread.
 export const CopilotView: React.FC<CopilotViewProps> = ({ currentUser }) => {
   return (
-    <div className="h-[calc(100dvh-3.5rem)] max-h-[calc(100dvh-3.5rem)] min-h-0 w-full overflow-hidden bg-background">
+    <div className="h-full min-h-0 flex-1 w-full overflow-hidden bg-background">
       <HextaAICanvas initialSidebarOpen={true} currentUser={currentUser} />
     </div>
   );

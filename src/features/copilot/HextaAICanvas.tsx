@@ -1,18 +1,17 @@
 import * as React from "react"
 import {
+  ChevronDownIcon,
   ChevronRightIcon,
   FileTextIcon,
   FolderIcon,
-    ListChecksIcon,
+  ListChecksIcon,
   PanelLeftIcon,
   PlusIcon,
   RefreshCwIcon,
   SearchIcon,
   SquareIcon,
   XIcon,
-  ArrowUp,
   Settings2,
-  Trash2,
   ShrinkIcon,
   MoreHorizontalIcon,
   ArrowRightLeftIcon,
@@ -24,15 +23,19 @@ import { AskCard } from "@/components/ui/ask-card"
 import { Button } from "@/components/ui/button"
 import { Composer, ComposerFooter, ComposerFooterEnd, ComposerPick } from "@/components/ui/composer"
 import { ContextMeter } from "./ContextMeter"
-import { Panel, PanelRow } from "@/components/ui/panel"
+import { Panel } from "@/components/ui/panel"
 import { Tag } from "@/components/ui/tag"
-import { StepGroup, type Step } from "@/components/ui/tool-steps"
+import { StepGroup } from "@/components/ui/tool-steps"
 import { TurnStatus } from "@/components/ui/turn-status"
+import type { Activity } from "@/components/ui/status-glyph"
 import { MarkdownContent } from "./MarkdownContent"
 import { ProviderAuthModal } from "./ProviderAuthModal"
 import { AgentTodos } from "./AgentTodos"
 import { toolToStep } from "./toolSteps"
 import { AskDialog } from "./AskDialog"
+import { FormDialog } from "./FormDialog"
+import { QueueTray } from "./QueueTray"
+import { SessionSidebar } from "./SessionSidebar"
 import { ThinkingBlock } from "./ThinkingBlock"
 import { ShadcnSelect } from "@/components/ui/ShadcnSelect"
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover"
@@ -241,7 +244,10 @@ export function HextaAICanvas({
   const {
     sessions,
     activeSessionId,
+    viewingSessionId,
+    isViewingOtherWhileBusy,
     switchSession,
+    jumpToRunningSession,
     createNewChat,
     deleteSession,
     messages,
@@ -261,6 +267,8 @@ export function HextaAICanvas({
     dismissNotice,
     uiPrompt,
     submitUiInput,
+    formPrompt,
+    submitForm,
     removeProvider,
     stats,
     askPrompt,
@@ -272,12 +280,18 @@ export function HextaAICanvas({
     status,
     setAutonomyMode,
     isProcessing,
+    turnStartedAt,
+    queue,
+    busyMode,
+    setBusyMode,
+    removeQueued,
+    promoteQueued,
+    deliverQueuedNow,
     sendPrompt,
     confirmApproval,
     abort,
     contextUsage,
     slashCommands,
-    refreshEngine,
     providers,
     loginProviders,
     oauthPrompt,
@@ -289,7 +303,6 @@ export function HextaAICanvas({
   } = useCopilot()
 
   const [sidebar, setSidebar] = React.useState(() => initialSidebarOpen && wide("(min-width: 48rem)"))
-  const [finding, setFinding] = React.useState<string | null>(null)
   const [value, setValue] = React.useState("")
   const [attached, setAttached] = React.useState<string[]>([])
   const [images, setImages] = React.useState<Array<{ name: string; data: string; mimeType: string }>>([])
@@ -356,13 +369,14 @@ export function HextaAICanvas({
 
   const thread = React.useRef<HTMLDivElement>(null)
   const grown = React.useRef(false)
+  const isNearBottomRef = React.useRef(true)
+  const [showJumpBottom, setShowJumpBottom] = React.useState(false)
+  const [taskNow, setTaskNow] = React.useState(() => Date.now())
   const turningTimerRef = React.useRef<number | null>(null)
-  const queuedTimerRef = React.useRef<number | null>(null)
 
   React.useEffect(() => {
     return () => {
       if (turningTimerRef.current !== null) window.clearTimeout(turningTimerRef.current)
-      if (queuedTimerRef.current !== null) window.clearTimeout(queuedTimerRef.current)
     }
   }, [])
 
@@ -395,18 +409,49 @@ export function HextaAICanvas({
     wasProcessing.current = isProcessing
   }, [isProcessing, loadWorkspaceFiles])
 
-  // Scroll to bottom as thread grows
+  // Smart sticky auto-scroll: only scroll if the user is already near the bottom
+  const handleThreadScroll = React.useCallback(() => {
+    const el = thread.current
+    if (!el) return
+    const dist = el.scrollHeight - el.scrollTop - el.clientHeight
+    const near = dist < 100
+    isNearBottomRef.current = near
+    setShowJumpBottom(!near && el.scrollHeight > el.clientHeight + 80)
+  }, [])
+
+  const scrollToBottom = React.useCallback((behavior: ScrollBehavior = "smooth") => {
+    const el = thread.current
+    if (!el) return
+    el.scrollTo({ top: el.scrollHeight, behavior })
+    isNearBottomRef.current = true
+    setShowJumpBottom(false)
+  }, [])
+
   const seen = React.useRef(0)
   React.useEffect(() => {
     const el = thread.current
-    if (el) {
-      // A whole conversation appearing at once (open / reload) jumps to the end; streaming glides.
-      const jumped = messages.length - seen.current > 2 || !grown.current
-      el.scrollTo({ top: el.scrollHeight, behavior: jumped ? "auto" : "smooth" })
+    if (!el) return
+    const jumped = Math.abs(messages.length - seen.current) > 2 || !grown.current
+    if (jumped || isNearBottomRef.current) {
+      el.scrollTo({ top: el.scrollHeight, behavior: "auto" })
+      isNearBottomRef.current = true
+      setShowJumpBottom(false)
     }
     seen.current = messages.length
     grown.current = true
-  }, [messages, isProcessing])
+  }, [messages, isProcessing, queue.steering.length, queue.followUp.length, askPrompt, formPrompt, uiPrompt])
+
+  // Keep running background subagent timers ticking every second
+  const hasRunningSubagents = React.useMemo(
+    () => subagents.some((s) => s.status === "started" || s.status === "running"),
+    [subagents]
+  )
+  React.useEffect(() => {
+    if (!hasRunningSubagents) return
+    setTaskNow(Date.now())
+    const id = window.setInterval(() => setTaskNow(Date.now()), 1000)
+    return () => window.clearInterval(id)
+  }, [hasRunningSubagents])
 
   // If both panels closed, close panel drawer
   React.useEffect(() => {
@@ -415,20 +460,21 @@ export function HextaAICanvas({
     }
   }, [panels])
 
-  // Keyboard shortcut Cmd+N for new chat
+  // Keyboard shortcut Cmd+N for new chat (only when idle)
   React.useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "n") {
         e.preventDefault()
-        createNewChat()
+        if (!isProcessing) createNewChat()
       }
     }
     window.addEventListener("keydown", onKey)
     return () => window.removeEventListener("keydown", onKey)
-  }, [createNewChat])
+  }, [createNewChat, isProcessing])
 
-  // Current session object
-  const currentSession = sessions.find((s) => s.id === activeSessionId) || {
+  // Current viewed session object
+  const displayedSessionId = viewingSessionId || activeSessionId
+  const currentSession = sessions.find((s) => s.id === displayedSessionId) || {
     id: "default",
     title: "New conversation",
     createdAt: Date.now(),
@@ -436,85 +482,114 @@ export function HextaAICanvas({
     messageCount: 0,
   }
 
-  // Session groups
-  const groups = React.useMemo(() => {
-    const list = sessions.map((s) => s.group || "Conversations")
-    return [...new Set(list)]
-  }, [sessions])
-
-  const found = finding?.trim().toLowerCase() ?? ""
-
   // Background tasks are omp's own subagents (native RPC), not UI-derived.
   const allTasks: Task[] = React.useMemo(() => {
     return [...subagents].reverse().map((sa) => {
       const running = sa.status === "started" || sa.status === "running"
-      const secs = Math.max(1, Math.round((Date.now() - sa.startedAt) / 1000))
+      const startMs =
+        typeof sa.startedAt === "number" && Number.isFinite(sa.startedAt)
+          ? sa.startedAt
+          : typeof sa.lastUpdate === "number" && Number.isFinite(sa.lastUpdate)
+            ? sa.lastUpdate
+            : taskNow
+      const endMs = running
+        ? taskNow
+        : typeof sa.endedAt === "number" && Number.isFinite(sa.endedAt)
+          ? sa.endedAt
+          : typeof sa.lastUpdate === "number" && Number.isFinite(sa.lastUpdate)
+            ? sa.lastUpdate
+            : startMs
+      const secs = Math.max(1, Math.round((endMs - startMs) / 1000))
+      const rawStatus = sa.status || "running"
       return {
         id: sa.id,
-        title: sa.description || sa.agent,
+        title: sa.description || sa.agent || "Subagent",
         kind: sa.detached ? "Background job" : "Subagent",
-        state: running ? "Running" : sa.status.charAt(0).toUpperCase() + sa.status.slice(1),
+        state: running ? "Running" : rawStatus.charAt(0).toUpperCase() + rawStatus.slice(1),
         time: secs < 60 ? `${secs}s` : `${Math.floor(secs / 60)}m ${secs % 60}s`,
         activity: running ? sa.agent : undefined,
         running,
       }
     })
-  }, [subagents, isProcessing])
+  }, [subagents, taskNow])
 
   const runningTasks = allTasks.filter((t) => t.running)
   const overTasks = allTasks.filter((t) => !t.running)
 
-  // Queued message state when agent is busy
-  const [queuedMessage, setQueuedMessage] = React.useState<{
-    text: string
-    attached: string[]
-    displaySnippet: string
-  } | null>(null)
-
-  const queuedRef = React.useRef<{
-    text: string
-    attached: string[]
-    displaySnippet: string
-  } | null>(null)
-  React.useEffect(() => {
-    queuedRef.current = queuedMessage
-  }, [queuedMessage])
-
-  // Automatically dispatch queued message when current turn completes
-  React.useEffect(() => {
-    if (!isProcessing && queuedRef.current) {
-      const q = queuedRef.current
-      setQueuedMessage(null)
-      sendPrompt(q.text, q.attached)
+  // Dynamic TurnStatus activity & label from live assistant message
+  const liveTurnStatus = React.useMemo((): { activity: Activity; label: string } => {
+    for (let i = messages.length - 1; i >= 0; i--) {
+      const m = messages[i]
+      if (m.role !== "assistant") continue
+      const runningTool = m.toolCalls?.find((t) => t.status === "running")
+      if (runningTool) {
+        let activity: Activity = "running"
+        if (["grep", "glob", "find", "web_search", "fetch", "read"].includes(runningTool.name)) {
+          activity = "searching"
+        } else if (["write", "edit", "ast_edit"].includes(runningTool.name)) {
+          activity = "writing"
+        }
+        const label = runningTool.intent || `Running ${runningTool.name.replace(/_/g, " ")}`
+        return { activity, label }
+      }
+      if (m.thinking && !m.content) return { activity: "thinking", label: "Thinking" }
+      if (m.content) return { activity: "writing", label: "Writing response" }
+      break
     }
-  }, [isProcessing, sendPrompt])
+    return { activity: "thinking", label: runningTasks[0]?.title || "Thinking" }
+  }, [messages, runningTasks])
 
-  const handleSendQueuedNow = async () => {
-    if (!queuedRef.current) return
-    const q = queuedRef.current
-    setQueuedMessage(null)
-    await abort()
-    if (queuedTimerRef.current !== null) window.clearTimeout(queuedTimerRef.current)
-    queuedTimerRef.current = window.setTimeout(() => {
-      sendPrompt(q.text, q.attached)
-    }, 120)
-  }
-
-  const handleCancelQueued = () => {
-    if (!queuedRef.current) return
-    const q = queuedRef.current
-    setValue(q.displaySnippet)
-    setQueuedMessage(null)
-  }
-
-  // Send message or queue if agent is busy
-  const handleSend = (text: string) => {
+  // Send message or steer/queue if agent is busy (clear draft only when accepted)
+  const handleSend = async (text: string) => {
     if (!text.trim() && images.length === 0) return
-    // omp really runs in the selected directory (see workDir), so no prompt rewriting is needed.
-    sendPrompt(text, attached, images)
-    setValue("")
-    setAttached([])
-    setImages([])
+    isNearBottomRef.current = true
+    const ok = await sendPrompt(text, attached, images)
+    if (ok) {
+      setValue("")
+      setAttached([])
+      setImages([])
+    }
+  }
+
+  const handleStop = async () => {
+    const restored = await abort()
+    if (restored.length > 0) {
+      const restoredText = restored
+        .map((r) => r.text)
+        .filter(Boolean)
+        .join("\n")
+      if (restoredText) {
+        setValue((prev) => (prev.trim() ? `${restoredText}\n${prev}` : restoredText))
+      }
+      const restoredImgs = restored.flatMap((r) => r.images || [])
+      if (restoredImgs.length > 0) {
+        setImages((prev) => [
+          ...prev,
+          ...restoredImgs.map((im, idx) => ({
+            name: `restored-${idx + 1}`,
+            data: im.data,
+            mimeType: im.mimeType,
+          })),
+        ])
+      }
+    }
+  }
+
+  const handleRemoveQueued = async (msg: string, queueType: "steering" | "followUp") => {
+    const res = await removeQueued(msg, queueType)
+    if (res.removed) {
+      setValue((prev) => (prev.trim() ? `${res.text}\n${prev}` : res.text))
+      if (res.images?.length) {
+        setImages((prev) => [
+          ...prev,
+          ...res.images!.map((im, idx) => ({
+            name: `queued-${idx + 1}`,
+            data: im.data,
+            mimeType: im.mimeType,
+          })),
+        ])
+      }
+    }
   }
 
   const workDirValue = workDir?.kind === "site" ? `site:${workDir.appId}` : workDir?.kind || "root"
@@ -611,133 +686,25 @@ export function HextaAICanvas({
 
       {/* Sessions Drawer / Sidebar */}
       {(sidebar || drawer === "sessions") && (
-        <aside
-          className={cn(
-            "w-[216px] shrink-0 flex-col border-r border-border/40 bg-sidebar z-30",
-            sidebar ? "md:flex" : "md:hidden",
-            drawer === "sessions"
-              ? "max-md:fixed max-md:inset-y-0 max-md:left-0 max-md:z-40 max-md:flex max-md:w-[272px] max-md:max-w-[85vw] max-md:bg-(--popover)"
-              : "max-md:hidden"
-          )}
-        >
-          {/* Header */}
-          <div className="flex h-12 shrink-0 items-center gap-[5px] border-b border-border/40 pr-2 pl-[11px]">
-            <span className="glass-chosen flex size-5 items-center justify-center rounded-[6px] text-[10px] font-semibold text-primary">
-              ND
-            </span>
-            <span className="text-sm font-medium truncate">ND Sessions</span>
-            <IconButton
-              label="Hide sessions"
-              className="ml-auto"
-              onClick={() => (wide("(min-width: 48rem)") ? setSidebar(false) : setDrawer(null))}
-            >
-              <PanelLeftIcon />
-            </IconButton>
-          </div>
-
-          {/* Action Row */}
-          <div className="flex flex-col gap-px px-1.5">
-            {finding === null ? (
-              <PanelRow onClick={() => setFinding("")}>
-                <SearchIcon /> Search
-              </PanelRow>
-            ) : (
-              <label className="flex h-7 items-center gap-2 rounded-sm bg-accent px-2 text-[12.5px] [&_svg]:size-3.5 [&_svg]:shrink-0 [&_svg]:text-muted-foreground">
-                <SearchIcon />
-                <input
-                  autoFocus
-                  value={finding}
-                  onChange={(event) => setFinding(event.target.value)}
-                  onKeyDown={(event) => event.key === "Escape" && setFinding(null)}
-                  placeholder="Search sessions"
-                  className="min-w-0 flex-1 bg-transparent outline-none placeholder:text-muted-foreground"
-                />
-                <button
-                  type="button"
-                  aria-label="Close search"
-                  onClick={() => setFinding(null)}
-                  className="rounded-sm outline-none hover:text-foreground"
-                >
-                  <XIcon />
-                </button>
-              </label>
-            )}
-            <PanelRow
-              onClick={() => {
-                createNewChat()
-                setDrawer(null)
-              }}
-            >
-              <PlusIcon /> New chat
-            </PanelRow>
-          </div>
-
-          {/* Sessions List */}
-          <div className="min-h-0 flex-1 overflow-y-auto [scrollbar-width:thin]">
-            {groups.map((group) => {
-              const rows = sessions.filter(
-                (each) =>
-                  (each.group || "Conversations") === group &&
-                  (!found || each.title.toLowerCase().includes(found))
-              )
-              return rows.length ? (
-                <React.Fragment key={group}>
-                  <p className="px-3.5 pt-5 pb-1 text-xs text-muted-foreground">{group}</p>
-                  <div className="flex flex-col gap-px px-1.5">
-                    {rows.map((each) => (
-                      <div key={each.id} className="group/row relative flex items-center">
-                        <PanelRow
-                          chosen={each.id === activeSessionId}
-                          onClick={() => {
-                            switchSession(each.id)
-                            setDrawer(null)
-                          }}
-                          className="pr-6"
-                        >
-                          <span className="truncate">{each.title}</span>
-                        </PanelRow>
-                        {sessions.length > 0 && (
-                          <button
-                            type="button"
-                            aria-label="Delete session"
-                            onClick={(e) => {
-                              e.stopPropagation()
-                              deleteSession(each.id)
-                            }}
-                            className="absolute right-1 hidden size-5 items-center justify-center rounded text-muted-foreground/60 hover:text-destructive group-hover/row:flex"
-                          >
-                            <Trash2 className="size-3" />
-                          </button>
-                        )}
-                      </div>
-                    ))}
-                  </div>
-                </React.Fragment>
-              ) : null
-            })}
-          </div>
-
-          {/* Footer User Info & Settings */}
-          <div className="flex items-center justify-between border-t border-border/40 p-2">
-            <button
-              type="button"
-              onClick={() => setIsSettingsOpen(true)}
-              className="group/settings flex flex-1 items-center gap-2 rounded-lg px-2 py-1.5 text-xs text-muted-foreground transition-all hover:bg-white/[0.05] hover:text-zinc-200 cursor-pointer"
-              title="ND-AI Settings"
-            >
-              <div className="flex size-6 shrink-0 items-center justify-center rounded-md bg-orange-500/15 font-mono text-[10px] font-bold text-orange-400 uppercase ring-1 ring-orange-500/30">
-                ND
-              </div>
-              <div className="flex flex-col min-w-0 text-left leading-tight">
-                <span className="truncate text-xs font-medium text-zinc-200">
-                  ND-AI
-                </span>
-                <span className="text-[10px] text-zinc-500 truncate">AI Settings</span>
-              </div>
-              <Settings2 className="ml-auto size-3.5 shrink-0 text-zinc-500 transition-colors group-hover/settings:text-zinc-200" />
-            </button>
-          </div>
-        </aside>
+        <SessionSidebar
+          sessions={sessions}
+          activeSessionId={activeSessionId}
+          viewingSessionId={viewingSessionId}
+          isProcessing={isProcessing}
+          isDrawer={drawer === "sessions"}
+          sidebarVisible={sidebar}
+          onHideSidebar={() => (wide("(min-width: 48rem)") ? setSidebar(false) : setDrawer(null))}
+          onSelectSession={(id) => {
+            void switchSession(id)
+            setDrawer(null)
+          }}
+          onCreateNewChat={() => {
+            void createNewChat()
+            setDrawer(null)
+          }}
+          onDeleteSession={(id) => void deleteSession(id)}
+          onOpenSettings={() => setIsSettingsOpen(true)}
+        />
       )}
 
       {/* Main Interactive Thread */}
@@ -825,7 +792,8 @@ export function HextaAICanvas({
         {/* Message Thread Scroller */}
         <div
           ref={thread}
-          className="flex min-h-0 flex-1 justify-center overflow-x-hidden overflow-y-auto px-4 pt-5 pb-6 [scrollbar-width:thin] md:px-6"
+          onScroll={handleThreadScroll}
+          className="relative flex min-h-0 flex-1 justify-center overflow-x-hidden overflow-y-auto px-4 pt-5 pb-6 [scrollbar-width:thin] md:px-6"
         >
           <div className={cn("flex w-full max-w-[620px] flex-col gap-4", messages.length ? "h-fit" : "h-full justify-center")}>
             {messages.map((turn: CopilotMessage) => (
@@ -937,9 +905,9 @@ export function HextaAICanvas({
               </React.Fragment>
             ))}
 
-            {todos.length > 0 && <AgentTodos todos={todos} />}
+            {todos.length > 0 && !isViewingOtherWhileBusy && <AgentTodos todos={todos} />}
 
-            {askPrompt && (
+            {askPrompt && !isViewingOtherWhileBusy && (
               <AskDialog
                 key={askPrompt.id}
                 prompt={askPrompt}
@@ -948,10 +916,19 @@ export function HextaAICanvas({
               />
             )}
 
-            {uiPrompt && (
+            {formPrompt && !isViewingOtherWhileBusy && (
+              <FormDialog
+                key={formPrompt.id}
+                prompt={formPrompt}
+                onSubmit={(data) => void submitForm(formPrompt.id, data)}
+                onCancel={() => void submitForm(formPrompt.id, null)}
+              />
+            )}
+
+            {uiPrompt && !isViewingOtherWhileBusy && (
               uiPrompt.kind === "select" ? (
                 <AskCard
-                  eyebrow="Agent question"
+                  eyebrow={uiPrompt.approval ? "Permission Required" : "Agent question"}
                   question={uiPrompt.title}
                   options={uiPrompt.options || []}
                   onAnswer={(opt) => submitUiInput(uiPrompt.id, opt)}
@@ -980,11 +957,11 @@ export function HextaAICanvas({
             )}
 
             {/* Live Turn Status */}
-            {isProcessing && (
+            {isProcessing && !isViewingOtherWhileBusy && (
               <TurnStatus
-                activity="thinking"
-                label={runningTasks[0]?.title || "Thinking"}
-                since={Date.now()}
+                activity={liveTurnStatus.activity}
+                label={liveTurnStatus.label}
+                since={turnStartedAt ?? undefined}
                 tokens={contextUsage?.tokens}
               />
             )}
@@ -1001,9 +978,40 @@ export function HextaAICanvas({
           </div>
         </div>
 
+        {/* Jump to latest button when scrolled up */}
+        {showJumpBottom && (
+          <div className="relative flex justify-center">
+            <button
+              type="button"
+              onClick={() => scrollToBottom("smooth")}
+              className="glass-panel absolute -top-9 z-10 inline-flex items-center gap-1.5 rounded-full border border-white/15 bg-background/90 px-3 py-1 text-[11.5px] text-zinc-200 shadow-lg hover:bg-accent cursor-pointer"
+            >
+              <ChevronDownIcon className="size-3.5" /> Jump to latest
+            </button>
+          </div>
+        )}
+
         {/* Composer Dock */}
         <div className="flex shrink-0 justify-center px-4 pb-4 md:px-6">
           <div className="w-full max-w-[620px]">
+            {isViewingOtherWhileBusy && (
+              <div className="mb-2 flex items-center justify-between gap-2 rounded-xl border border-orange-500/30 bg-orange-500/10 px-3 py-2 text-xs backdrop-blur-md">
+                <div className="flex min-w-0 items-center gap-2">
+                  <span className="size-2 shrink-0 rounded-full bg-orange-400 animate-pulse" />
+                  <span className="truncate text-zinc-200">
+                    Viewing another conversation (read-only) — a turn is running.
+                    {(askPrompt || formPrompt || uiPrompt) && " Input required."}
+                  </span>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => void jumpToRunningSession()}
+                  className="shrink-0 rounded-md bg-orange-500 px-2.5 py-1 text-[11.5px] font-medium text-white hover:bg-orange-400 transition-colors cursor-pointer"
+                >
+                  Return to running chat
+                </button>
+              </div>
+            )}
             {notice && (
               <div
                 role="status"
@@ -1047,43 +1055,24 @@ export function HextaAICanvas({
                 </div>
               </div>
             )}
-            {/* Queued Message Banner */}
-            {queuedMessage && (
-              <div className="mb-2 flex items-center justify-between gap-2 rounded-xl border border-orange-500/30 bg-orange-500/10 px-3 py-2 text-xs shadow-lg backdrop-blur-md animate-in fade-in slide-in-from-bottom-2 duration-150">
-                <div className="flex min-w-0 items-center gap-2">
-                  <span className="flex items-center gap-1.5 rounded-full bg-orange-500/20 px-2 py-0.5 text-[10px] font-mono font-semibold uppercase tracking-wider text-orange-400 border border-orange-500/30">
-                    <span className="size-1.5 rounded-full bg-orange-400 animate-pulse" />
-                    Queued message
-                  </span>
-                  <span className="truncate text-zinc-200 font-sans max-w-[320px] sm:max-w-[420px]">
-                    {queuedMessage.displaySnippet}
-                  </span>
-                </div>
-                <div className="flex items-center gap-1.5 shrink-0">
-                  <button
-                    type="button"
-                    title="Send now (interrupts current turn)"
-                    onClick={handleSendQueuedNow}
-                    className="inline-flex size-6 items-center justify-center rounded-md bg-orange-500 text-white hover:bg-orange-600 transition-colors shadow-xs"
-                  >
-                    <ArrowUp className="size-3.5" />
-                  </button>
-                  <button
-                    type="button"
-                    title="Cancel queued message"
-                    onClick={handleCancelQueued}
-                    className="inline-flex size-6 items-center justify-center rounded-md bg-white/[0.08] text-zinc-400 hover:bg-white/[0.16] hover:text-zinc-200 transition-colors"
-                  >
-                    <XIcon className="size-3.5" />
-                  </button>
-                </div>
-              </div>
+            {/* Live Steer / Follow-up Queue Tray */}
+            {!isViewingOtherWhileBusy && (
+              <QueueTray
+                queue={queue}
+                isProcessing={isProcessing}
+                busyMode={busyMode}
+                onBusyModeChange={setBusyMode}
+                onDeliverNow={() => void deliverQueuedNow()}
+                onPromote={(msg) => void promoteQueued(msg)}
+                onRemove={(msg, qType) => void handleRemoveQueued(msg, qType)}
+              />
             )}
 
             <Composer
               textareaProps={{
                 "aria-label": "Message",
                 onPaste: (e: React.ClipboardEvent<HTMLTextAreaElement>) => {
+                  if (isViewingOtherWhileBusy) return
                   const files = Array.from(e.clipboardData.files)
                   if (files.length) {
                     e.preventDefault()
@@ -1093,9 +1082,11 @@ export function HextaAICanvas({
               } as any}
               value={value}
               onValueChange={setValue}
-              onSubmit={handleSend}
-              running={isProcessing}
-              onStop={abort}
+              onSubmit={(t) => void handleSend(t)}
+              running={isProcessing && !isViewingOtherWhileBusy}
+              disabled={isViewingOtherWhileBusy}
+              onStop={() => void handleStop()}
+              sendLabel={isProcessing ? (busyMode === "steer" ? "Steer" : "Queue follow-up") : "Send"}
               slashCommands={flattenedSlashCommands}
               slashActions={[{ name: "reload", description: "Reload skills (picks up new or changed skills)", action: true }]}
               onSlashAction={() => void reloadSkills()}
@@ -1110,8 +1101,16 @@ export function HextaAICanvas({
                 setAttached((all) => all.slice(0, -1))
                 return true
               }}
-              placeholder="Ask NextDeploy AI, or type / for skills and commands…"
-              canSubmit={value.trim().length > 0 || images.length > 0}
+              placeholder={
+                isViewingOtherWhileBusy
+                  ? "Read-only preview — switch back to the running chat to send…"
+                  : isProcessing
+                    ? busyMode === "steer"
+                      ? "Type to steer the current turn (interrupts next step)…"
+                      : "Type a follow-up message (runs after turn finishes)…"
+                    : "Ask NextDeploy AI, or type / for skills and commands…"
+              }
+              canSubmit={!isViewingOtherWhileBusy && (value.trim().length > 0 || images.length > 0)}
               leading={
                 <>
                   <Button
@@ -1119,7 +1118,7 @@ export function HextaAICanvas({
                     size="icon"
                     aria-label="Attach files or images"
                     title="Attach files or images from this computer"
-                    disabled={uploading}
+                    disabled={uploading || isViewingOtherWhileBusy}
                     onClick={() => attachInput.current?.click()}
                     className="shrink-0 text-muted-foreground"
                   >
@@ -1333,6 +1332,7 @@ export function HextaAICanvas({
           onStartOAuth={startOAuthLogin}
           onSubmitOAuthInput={submitOAuthInput}
           onRemoveProvider={removeProvider}
+          onSaveProviders={saveProviders}
         />
       )}
     </div>

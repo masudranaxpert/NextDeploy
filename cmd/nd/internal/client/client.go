@@ -63,6 +63,9 @@ func (c *Client) Do(method, path string, body any) ([]byte, int, error) {
 
 // DoWithTimeout executes an authenticated request with a custom timeout duration (0 uses default).
 func (c *Client) DoWithTimeout(method, path string, body any, timeout time.Duration) ([]byte, int, error) {
+	if c == nil {
+		return nil, 0, fmt.Errorf("not logged in. Run: nd login <server_url> or set ND_SERVER_URL and ND_TOKEN")
+	}
 	if timeout <= 0 {
 		timeout = 30 * time.Second
 	}

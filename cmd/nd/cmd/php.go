@@ -21,13 +21,17 @@ func RunDB(cl *client.Client, args []string) error {
 
 // RunPHP handles all PHP hosting operations under 'nd php'.
 func RunPHP(cl *client.Client, args []string) error {
-	if len(args) == 0 || args[0] == "-h" || args[0] == "--help" {
+	if len(args) == 0 || args[0] == "-h" || args[0] == "--help" || args[0] == "help" {
 		printPHPHelp()
 		return nil
 	}
 
 	sub := args[0]
 	rest := args[1:]
+	if HasHelpOption(rest) && sub != "create" && sub != "new" && sub != "db" && sub != "cron" {
+		printPHPHelp()
+		return nil
+	}
 
 	switch sub {
 	case "list", "ls":
@@ -415,7 +419,7 @@ func runPHPPMA(cl *client.Client, args []string) error {
 // ─── Database Operations (nd php db ...) ───────────────────────────────────
 
 func runPHPDB(cl *client.Client, args []string) error {
-	if len(args) == 0 || args[0] == "-h" || args[0] == "--help" {
+	if len(args) == 0 || args[0] == "-h" || args[0] == "--help" || args[0] == "help" {
 		fmt.Println("Usage: nd php db <subcommand> [args...]")
 		fmt.Println("\nManage MariaDB databases and users:")
 		fmt.Println("  list [app_id]                                    List databases for site")
@@ -432,6 +436,20 @@ func runPHPDB(cl *client.Client, args []string) error {
 
 	sub := args[0]
 	rest := args[1:]
+	if HasHelpOption(rest) && sub != "user" {
+		fmt.Println("Usage: nd php db <subcommand> [args...]")
+		fmt.Println("\nManage MariaDB databases and users:")
+		fmt.Println("  list [app_id]                                    List databases for site")
+		fmt.Println("  create [app_id] <dbname> [--user u] [--password pw] Create a database (and optional granted user)")
+		fmt.Println("  grant [app_id] <user_or_id> <db_or_id> [--access all|read] Grant MariaDB privileges")
+		fmt.Println("  rm [app_id] <dbid>                               Delete a database")
+		fmt.Println("  export [app_id] <dbid> [file.sql]                Export SQL dump of database")
+		fmt.Println("  import [app_id] <dbid> <file.sql>                Import SQL dump into database")
+		fmt.Println("  user list [app_id]                               List database users")
+		fmt.Println("  user create [app_id] <user> [password] [--db id] Create database user")
+		fmt.Println("  user rm [app_id] <uid>                           Delete database user")
+		return nil
+	}
 
 	switch sub {
 	case "list", "ls":
@@ -645,7 +663,7 @@ func runPHPDB(cl *client.Client, args []string) error {
 }
 
 func runPHPDBUser(cl *client.Client, args []string) error {
-	if len(args) == 0 || args[0] == "-h" || args[0] == "--help" {
+	if len(args) == 0 || HasHelpOption(args) {
 		fmt.Println("Usage: nd php db user <list|create|rm> [args...]")
 		return nil
 	}
@@ -756,7 +774,7 @@ func runPHPDBUser(cl *client.Client, args []string) error {
 // ─── Cron Operations (nd php cron ...) ─────────────────────────────────────
 
 func runPHPCron(cl *client.Client, args []string) error {
-	if len(args) == 0 || args[0] == "-h" || args[0] == "--help" {
+	if len(args) == 0 || HasHelpOption(args) {
 		fmt.Println("Usage: nd php cron <list|add|rm|run> [args...]")
 		fmt.Println("\nManage PHP scheduled cron jobs:")
 		fmt.Println("  list [app_id]                            List cron jobs for site")

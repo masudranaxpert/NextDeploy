@@ -127,24 +127,32 @@ func run() int {
 		return 0
 	}
 
-	// All other commands require a saved config or env variables
-	cfg, err := config.Load()
-	if err != nil || cfg.ServerURL == "" || cfg.Token == "" {
-		fmt.Fprintln(os.Stderr, "Not logged in. Run: nd login <server_url> or set ND_SERVER_URL and ND_TOKEN")
-		return 1
+	offlineHelp := cmd.IsOfflineHelp(command, rest)
+	var cfg config.Config
+	var cl *client.Client
+	if !offlineHelp {
+		// All other commands require a saved config or env variables
+		var err error
+		cfg, err = config.Load()
+		if err != nil || cfg.ServerURL == "" || cfg.Token == "" {
+			fmt.Fprintln(os.Stderr, "Not logged in. Run: nd login <server_url> or set ND_SERVER_URL and ND_TOKEN")
+			return 1
+		}
+
+		// Ensure persistent device session ID
+		sessID := cfg.EnsureDeviceID()
+		if cfg.DeviceID != "" {
+			_ = config.Save(cfg)
+		}
+		cl = client.New(cfg, sessID, version)
+
+		// Register/refresh CLI session heartbeat for this device
+		hostname, _ := os.Hostname()
+		cl.Heartbeat(hostname, runtime.GOOS, runtime.GOARCH, version)
+		go heartbeatLoop(cl, hostname, version)
 	}
 
-	// Ensure persistent device session ID
-	sessID := cfg.EnsureDeviceID()
-	if cfg.DeviceID != "" {
-		_ = config.Save(cfg)
-	}
-	cl := client.New(cfg, sessID, version)
-
-	// Register/refresh CLI session heartbeat for this device
-	hostname, _ := os.Hostname()
-	cl.Heartbeat(hostname, runtime.GOOS, runtime.GOARCH, version)
-	go heartbeatLoop(cl, hostname, version)
+	var err error
 
 	// Handle graceful termination on Ctrl+C (SIGINT)
 	sigChan := make(chan os.Signal, 1)

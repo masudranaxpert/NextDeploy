@@ -603,3 +603,112 @@ func TestCLI_PushDeployValidationAndRebuild(t *testing.T) {
 		t.Fatalf("expected success output, got:\n%s", out)
 	}
 }
+
+func TestCLI_OfflineHelpZeroRequests(t *testing.T) {
+	calls := []struct {
+		name string
+		fn   func() error
+	}{
+		{"deploy", func() error { return RunDeploy(nil, []string{"auto-upload", "--help"}) }},
+		{"stop", func() error { return RunStop(nil, []string{"--help"}) }},
+		{"down", func() error { return RunDown(nil, []string{"-h"}) }},
+		{"restart", func() error { return RunRestart(nil, []string{"--help"}) }},
+		{"logs", func() error { return RunLogs(nil, []string{"--help"}) }},
+		{"push", func() error { return RunPush(nil, []string{"--help"}) }},
+		{"backup schedule", func() error { return RunBackup(nil, []string{"schedule", "--help"}) }},
+	}
+	for _, tc := range calls {
+		out, err := captureOutput(tc.fn)
+		if err != nil {
+			t.Fatalf("%s --help returned unexpected error: %v", tc.name, err)
+		}
+		if !strings.Contains(out, "Usage:") {
+			t.Fatalf("%s --help did not print Usage, got:\n%s", tc.name, out)
+		}
+	}
+}
+
+func TestCLI_DecodeBackupSchedules(t *testing.T) {
+	snakeJSON := []byte(`{"schedules":[
+		{"id":1,"app_id":"flixbd","destination_id":2,"backup_type":"app","cron_expression":"0 2 * * *","retention_count":10,"enabled":true},
+		{"id":2,"app_id":"auto-upload","dest_id":2,"backup_type":"volume","cron_expression":"0 2 * * *","retention_count":10,"enabled":true},
+		{"id":3,"app_id":"ispbilling","destination_id":2,"backup_type":"app","cron_expression":"0 2 * * *","keep_count":10,"enabled":false}
+	]}`)
+	rows := decodeBackupSchedules(snakeJSON)
+	if len(rows) != 3 {
+		t.Fatalf("decodeBackupSchedules snake_case len=%d, want 3", len(rows))
+	}
+	if rows[0].AppID != "flixbd" || rows[1].DestID != 2 || rows[1].RetentionCount != 10 || rows[2].RetentionCount != 10 || rows[2].Enabled {
+		t.Fatalf("unexpected decoded snake_case schedule rows: %+v", rows)
+	}
+
+	pascalJSON := []byte(`{"schedules":[
+		{"ID":9,"AppID":"legacy-app","DestinationID":4,"BackupType":"full","CronExpression":"30 3 * * *","RetentionCount":7,"Enabled":true}
+	]}`)
+	legacyRows := decodeBackupSchedules(pascalJSON)
+	if len(legacyRows) != 1 {
+		t.Fatalf("decodeBackupSchedules PascalCase len=%d, want 1", len(legacyRows))
+	}
+	if legacyRows[0].ID != 9 || legacyRows[0].AppID != "legacy-app" || legacyRows[0].DestID != 4 || legacyRows[0].CronExpr != "30 3 * * *" || legacyRows[0].RetentionCount != 7 {
+		t.Fatalf("unexpected decoded PascalCase schedule row: %+v", legacyRows[0])
+	}
+}
+
+func TestCLI_DeployPollingAfterTimeoutAndUnknownFlag(t *testing.T) {
+	pollCalls := 0
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == http.MethodPost && r.URL.Path == "/api/v1/apps/slow-app/deploy":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"job_id":     "job_slow_1",
+				"app_id":     "slow-app",
+				"status":     "timeout",
+				"ok":         false,
+				"duration_s": 60,
+			})
+		case r.Method == http.MethodGet && r.URL.Path == "/api/v1/apps/slow-app/deploy-logs":
+			pollCalls++
+			if pollCalls == 1 {
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"job_id":      "job_slow_1",
+					"running":     true,
+					"ok":          false,
+					"next_offset": 24,
+					"new_output":  "Installing pip packages...\n",
+				})
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"job_id":      "job_slow_1",
+				"running":     false,
+				"ok":          true,
+				"duration_s":  195,
+				"next_offset": 48,
+				"new_output":  "Container healthy.\n",
+			})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer ts.Close()
+
+	cl := client.New(config.Config{ServerURL: ts.URL, Token: "test-token"}, "test-sess")
+
+	if err := RunDeploy(cl, []string{"slow-app", "--bogus-flag"}); err == nil {
+		t.Fatal("expected unknown flag error from RunDeploy")
+	}
+
+	out, err := captureOutput(func() error {
+		return RunDeploy(cl, []string{"slow-app", "--timeout", "5m"})
+	})
+	if err != nil {
+		t.Fatalf("RunDeploy expected exit 0 after polling completion, got: %v", err)
+	}
+	if pollCalls != 2 {
+		t.Fatalf("expected 2 deploy-logs poll requests, got %d", pollCalls)
+	}
+	if !strings.Contains(out, "Deployment succeeded") || !strings.Contains(out, "195s") {
+		t.Fatalf("expected final success message with 195s duration, got:\n%s", out)
+	}
+}

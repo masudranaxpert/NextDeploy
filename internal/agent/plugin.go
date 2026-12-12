@@ -40,7 +40,7 @@ const (
 	// DefaultEngineVersion is the omp release this panel version is tested with. It is pinned
 	// on purpose: a new omp release can change its RPC protocol, so it is raised together with
 	// a panel release instead of following "latest".
-	DefaultEngineVersion = "v19.0.0"
+	DefaultEngineVersion = "v19.5.1"
 
 	pluginReleaseRepo = "https://github.com/can1357/oh-my-pi/releases"
 	// pluginInstallMarker is written by install.sh --with-ai; the panel installs AI on its
@@ -69,7 +69,10 @@ type PluginStatus struct {
 	Progress   int    `json:"progress,omitempty"` // download percent while installing
 	DiskMB     int64  `json:"disk_mb"`            // engine plus the tools omp downloaded itself
 	// AntigravityMB is the Antigravity CLI omp downloads for the Gemini/Antigravity provider.
-	AntigravityMB int64 `json:"antigravity_mb"`
+	AntigravityMB   int64  `json:"antigravity_mb"`
+	LatestVersion   string `json:"latest_version,omitempty"`
+	UpdateAvailable bool   `json:"update_available,omitempty"`
+	CheckedAt       int64  `json:"checked_at,omitempty"`
 }
 
 type pluginState struct {
@@ -77,6 +80,8 @@ type pluginState struct {
 	installing bool
 	lastErr    string
 	progress   int
+	latestVer  string
+	checkedAt  time.Time
 }
 
 // pluginHTTP is replaceable in tests.
@@ -156,6 +161,14 @@ func pluginArch() string {
 
 // PluginStatus reports the plugin state.
 func (m *Manager) PluginStatus(ctx context.Context) PluginStatus {
+	return m.PluginStatusWithCheck(ctx, false)
+}
+
+// PluginStatusWithCheck reports the plugin state, optionally querying GitHub for the latest omp release.
+func (m *Manager) PluginStatusWithCheck(ctx context.Context, check bool) PluginStatus {
+	if check {
+		_, _ = m.CheckLatestEngineVersion(ctx, true)
+	}
 	st := PluginStatus{Wanted: m.aiWanted(ctx), Arch: runtime.GOARCH}
 	st.Target = m.targetVersion(ctx)
 	if p, src := m.binary(); p != "" {
@@ -173,7 +186,27 @@ func (m *Manager) PluginStatus(ctx context.Context) PluginStatus {
 	}
 	m.plugin.mu.Lock()
 	st.Installing, st.Error, st.Progress = m.plugin.installing, m.plugin.lastErr, m.plugin.progress
+	latest := m.plugin.latestVer
+	checkedAt := m.plugin.checkedAt
 	m.plugin.mu.Unlock()
+	if latest != "" {
+		st.LatestVersion = latest
+	}
+	if !checkedAt.IsZero() {
+		st.CheckedAt = checkedAt.UnixMilli()
+	}
+	if st.Source == "plugin" && st.Version != "" && st.Version != "manual" {
+		candidate := latest
+		if candidate == "" || isNewerVersion(DefaultEngineVersion, candidate) {
+			candidate = DefaultEngineVersion
+		}
+		if isNewerVersion(candidate, st.Version) {
+			st.UpdateAvailable = true
+			if st.LatestVersion == "" {
+				st.LatestVersion = candidate
+			}
+		}
+	}
 	st.Enabled = st.Wanted && st.Installed && !st.Installing
 	var total int64
 	if st.Source == "plugin" {
@@ -185,6 +218,91 @@ func (m *Manager) PluginStatus(ctx context.Context) PluginStatus {
 	st.DiskMB = (total + (1<<20 - 1)) >> 20
 	st.AntigravityMB = (dirSize(m.antigravityBinDir()) + (1<<20 - 1)) >> 20
 	return st
+}
+
+// CheckLatestEngineVersion resolves and caches the latest upstream omp release tag.
+func (m *Manager) CheckLatestEngineVersion(ctx context.Context, force bool) (string, error) {
+	if !force {
+		m.plugin.mu.Lock()
+		cached := m.plugin.latestVer
+		at := m.plugin.checkedAt
+		m.plugin.mu.Unlock()
+		if cached != "" && time.Since(at) < 30*time.Minute {
+			return cached, nil
+		}
+	}
+	cctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	v, err := resolveLatest(cctx, pluginBaseURL)
+	if err != nil {
+		return "", err
+	}
+	m.plugin.mu.Lock()
+	m.plugin.latestVer = v
+	m.plugin.checkedAt = time.Now()
+	m.plugin.mu.Unlock()
+	return v, nil
+}
+
+// UpdateAI upgrades or reinstalls the omp binary to version (or the latest tested/upstream release when empty).
+func (m *Manager) UpdateAI(ctx context.Context, version string) error {
+	if m.activePrompt.Load() {
+		return errors.New("AI is answering a request; stop it first")
+	}
+	m.plugin.mu.Lock()
+	busy := m.plugin.installing
+	m.plugin.mu.Unlock()
+	if busy {
+		return errors.New("AI is already being installed; wait until the download finishes")
+	}
+	version = strings.TrimSpace(version)
+	if version == "" {
+		version = DefaultEngineVersion
+		if v, err := m.CheckLatestEngineVersion(ctx, true); err == nil && isNewerVersion(v, version) {
+			version = v
+		}
+	}
+	return m.EnableAI(ctx, version)
+}
+
+func parseSemverParts(v string) (maj, min, pat int, pre string, ok bool) {
+	v = strings.TrimPrefix(strings.TrimSpace(v), "v")
+	if idx := strings.IndexByte(v, '-'); idx >= 0 {
+		pre = v[idx+1:]
+		v = v[:idx]
+	}
+	parts := strings.Split(v, ".")
+	if len(parts) != 3 {
+		return 0, 0, 0, "", false
+	}
+	a, err1 := strconv.Atoi(parts[0])
+	b, err2 := strconv.Atoi(parts[1])
+	c, err3 := strconv.Atoi(parts[2])
+	if err1 != nil || err2 != nil || err3 != nil {
+		return 0, 0, 0, "", false
+	}
+	return a, b, c, pre, true
+}
+
+func isNewerVersion(candidate, current string) bool {
+	ca, cb, cc, cpre, cok := parseSemverParts(candidate)
+	ka, kb, kc, kpre, kok := parseSemverParts(current)
+	if !cok || !kok {
+		return candidate != "" && current != "" && candidate != current
+	}
+	if ca != ka {
+		return ca > ka
+	}
+	if cb != kb {
+		return cb > kb
+	}
+	if cc != kc {
+		return cc > kc
+	}
+	if kpre != "" && cpre == "" {
+		return true
+	}
+	return false
 }
 
 // targetVersion is the omp release Enable installs: the admin override or the pinned default.
@@ -255,10 +373,10 @@ func (m *Manager) EnableAI(ctx context.Context, version string) error {
 	}
 	explicit := false
 	if version != "" {
-		// A version asked for by name replaces even a hand-placed engine.
+		// A version asked for by name replaces even a hand-placed or system engine.
 		_, src := m.binary()
 		cur, _ := os.ReadFile(m.pluginVerFile())
-		explicit = src == "plugin" && (version == "latest" || strings.TrimSpace(string(cur)) != m.targetVersion(ctx))
+		explicit = (src == "plugin" || src == "system") && (version == "latest" || strings.TrimSpace(string(cur)) != m.targetVersion(ctx))
 	}
 	if explicit || m.needsDownload(ctx) {
 		m.startInstall(m.targetVersion(ctx))

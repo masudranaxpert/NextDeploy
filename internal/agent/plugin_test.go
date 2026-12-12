@@ -279,3 +279,31 @@ func TestCleanAntigravityKeepsLogins(t *testing.T) {
 		t.Fatalf("antigravity size after clean = %d", st.AntigravityMB)
 	}
 }
+
+func TestUpdateAIAndSemverComparison(t *testing.T) {
+	skipUnsupportedArch(t)
+	if !isNewerVersion("v19.5.1", "v19.0.0") || isNewerVersion("v19.0.0", "v19.5.1") || isNewerVersion("v19.5.1", "v19.5.1") {
+		t.Fatal("semver comparison mismatch")
+	}
+	m, store := newPluginTestManager(t)
+	ctx := context.Background()
+	fakeReleases(t, "v19.0.0", []byte("old"), "")
+	if err := m.EnableAI(ctx, "v19.0.0"); err != nil {
+		t.Fatal(err)
+	}
+	st := waitInstalled(t, m)
+	if st.Version != "v19.0.0" || !st.UpdateAvailable || st.LatestVersion != DefaultEngineVersion {
+		t.Fatalf("expected update available from v19.0.0 to %s, got %+v", DefaultEngineVersion, st)
+	}
+	fakeReleases(t, DefaultEngineVersion, []byte("new-omp"), "")
+	if err := m.UpdateAI(ctx, ""); err != nil {
+		t.Fatal(err)
+	}
+	st2 := waitInstalled(t, m)
+	if !st2.Enabled || st2.Version != DefaultEngineVersion || st2.UpdateAvailable {
+		t.Fatalf("expected updated to %s without update flag, got %+v", DefaultEngineVersion, st2)
+	}
+	if got := store.GetSetting(ctx, SettingAIPluginVersion); got != "" {
+		t.Fatalf("updating to DefaultEngineVersion should unpin override, got %q", got)
+	}
+}

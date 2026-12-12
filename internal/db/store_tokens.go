@@ -121,7 +121,7 @@ func (s *Store) ValidateAPIToken(ctx context.Context, rawToken string) (User, AP
 	var tokenCol sql.NullString
 	var allowRevealInt, allowServerExecInt, allowContainerExecInt, allowAppDeleteInt int
 
-	err := s.db.QueryRowContext(ctx,
+	err := s.reader().QueryRowContext(ctx,
 		`SELECT id, user_id, name, COALESCE(token, ''), token_prefix, COALESCE(kind, 'cli'), allow_env_reveal, allow_server_exec, allow_container_exec, COALESCE(allow_app_delete, 0), created_at, expires_at, last_used_at 
 		 FROM api_tokens 
 		 WHERE token_hash = ? AND (expires_at IS NULL OR expires_at = '' OR expires_at > ?)`,
@@ -161,7 +161,7 @@ func (s *Store) ValidateAPIToken(ctx context.Context, rawToken string) (User, AP
 
 // ListAPITokensForUser returns metadata for all tokens belonging to the specified user.
 func (s *Store) ListAPITokensForUser(ctx context.Context, userID int64) ([]APIToken, error) {
-	rows, err := s.db.QueryContext(ctx,
+	rows, err := s.reader().QueryContext(ctx,
 		`SELECT id, user_id, name, COALESCE(token, ''), token_prefix, COALESCE(kind, 'cli'), allow_env_reveal, allow_server_exec, allow_container_exec, COALESCE(allow_app_delete, 0), created_at, expires_at, last_used_at 
 		 FROM api_tokens WHERE user_id = ? ORDER BY id DESC`, userID)
 	if err != nil {

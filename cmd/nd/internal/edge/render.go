@@ -8,6 +8,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"time"
 )
 
 const (
@@ -26,6 +27,7 @@ type RenderPanelInput struct {
 	CAStatus     string // CAStatusOK or CAStatusMissing
 	OriginsLink  string // path to origins symlink, e.g. /etc/caddy/nd/origins
 	Routes       []EdgeRoute
+	Now          time.Time
 }
 
 // RenderCaddyfileManagedRegion renders the nd-edge managed block (§5.1).

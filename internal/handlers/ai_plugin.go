@@ -27,12 +27,33 @@ func (p *Panel) RequireAIMiddleware(c *fiber.Ctx) error {
 	return c.Next()
 }
 
-// GET /api/v1/ai/plugin
+// GET /api/v1/ai/plugin?check=1
 func (p *Panel) AIPluginStatus(c *fiber.Ctx) error {
 	if p.Copilot == nil {
 		return c.Status(fiber.StatusServiceUnavailable).JSON(fiber.Map{"ok": false, "error": "AI module unavailable"})
 	}
-	return c.JSON(fiber.Map{"ok": true, "plugin": p.Copilot.PluginStatus(c.UserContext())})
+	check := c.Query("check") == "1" || c.Query("check") == "true"
+	return c.JSON(fiber.Map{"ok": true, "plugin": p.Copilot.PluginStatusWithCheck(c.UserContext(), check)})
+}
+
+// POST /api/v1/ai/plugin/update  {"version": "latest" | "v19.5.1" | ""}
+func (p *Panel) AIPluginUpdate(c *fiber.Ctx) error {
+	if p.Copilot == nil {
+		return c.Status(fiber.StatusServiceUnavailable).JSON(fiber.Map{"ok": false, "error": "AI module unavailable"})
+	}
+	var req struct {
+		Version string `json:"version"`
+	}
+	_ = c.BodyParser(&req)
+	if req.Version == "" {
+		req.Version = strings.TrimSpace(c.FormValue("version"))
+	}
+	ctx := c.UserContext()
+	if err := p.Copilot.UpdateAI(ctx, req.Version); err != nil {
+		return c.Status(fiber.StatusConflict).JSON(fiber.Map{"ok": false, "error": err.Error()})
+	}
+	p.RecordAuditLog(c, "ai.update", "ai_plugin", "omp", strings.TrimSpace(req.Version))
+	return c.JSON(fiber.Map{"ok": true, "plugin": p.Copilot.PluginStatus(ctx)})
 }
 
 // POST /api/v1/ai/plugin/enable  {"version": "latest" | "v18.13.2"}

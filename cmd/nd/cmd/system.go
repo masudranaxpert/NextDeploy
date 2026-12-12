@@ -12,6 +12,12 @@ import (
 
 // RunTop handles 'nd top' and 'nd stats' for host performance metrics.
 func RunTop(cl *client.Client, args []string) error {
+	if HasHelpOption(args) {
+		fmt.Println("Usage: nd top [--json]")
+		fmt.Println("       nd stats [--json]")
+		fmt.Println("\nShow live host CPU, memory, disk, and running container telemetry.")
+		return nil
+	}
 	data, status, err := cl.Do("GET", "/api/v1/system/top", nil)
 	if err != nil {
 		return err
@@ -82,6 +88,11 @@ func RunClean(cl *client.Client, args []string) error {
 
 // RunAudit handles 'nd audit' to display recent system audit logs.
 func RunAudit(cl *client.Client, args []string) error {
+	if HasHelpOption(args) {
+		fmt.Println("Usage: nd audit [-n <lines>|--lines <lines>]")
+		fmt.Println("\nDisplay recent panel audit log events.")
+		return nil
+	}
 	lines := 25
 	for i := 0; i < len(args); i++ {
 		if (args[i] == "-n" || args[i] == "--lines") && i+1 < len(args) {

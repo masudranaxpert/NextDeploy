@@ -52,6 +52,11 @@ func compareSemver(a, b string) int {
 
 // RunUpdate checks for the latest GitHub release and updates the nd binary in-place.
 func RunUpdate(args []string) error {
+	if HasHelpOption(args) {
+		fmt.Println("Usage: nd update [--check|-c] [--force|-f]")
+		fmt.Println("\nCheck for or install the latest nd CLI release from GitHub.")
+		return nil
+	}
 	checkOnly := false
 	force := false
 	for _, arg := range args {

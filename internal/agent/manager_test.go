@@ -9,6 +9,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"panel/internal/agent/omprpc"
 )
 
 func TestAgentManagerAutonomyMode(t *testing.T) {
@@ -228,5 +230,95 @@ func TestRunCLILoginStreamAntigravityFlow(t *testing.T) {
 	gotStdin := written.String()
 	if gotStdin != "yes\nhttps://antigravity.google/oauth-callback?code=4/test\n" {
 		t.Fatalf("unexpected stdin written: %q", gotStdin)
+	}
+}
+
+func TestLiveTurnSnapshotAndSteerOrdering(t *testing.T) {
+	mgr := NewManager(nil, nil, t.TempDir())
+	mgr.setActiveSession("/tmp/sessions/s1.jsonl", "s1")
+	mgr.beginLiveTurn("initial task", nil)
+
+	// Duplicate delivery of the initial user prompt must not create a second bubble.
+	if _, emitted := mgr.recordLiveUserDelivered("initial task", nil, 100); emitted {
+		t.Fatal("expected initial user prompt delivery to deduplicate")
+	}
+
+	mgr.recordLiveThinkingDelta("thinking step 1")
+	mgr.recordLiveToolStart("tc1", "read", `{"path":"README.md"}`, "Read README")
+	mgr.recordLiveToolEnd("tc1", "read", `{"content":[{"type":"text","text":"ok"}]}`, false)
+	mgr.recordLiveTextDelta("Checking README...")
+
+	// Steer arrives mid-turn
+	um, emitted := mgr.recordLiveUserDelivered("also check nginx", nil, 200)
+	if !emitted || um.Content != "also check nginx" {
+		t.Fatalf("expected steer user_message emission, got emitted=%v msg=%+v", emitted, um)
+	}
+	am, opened := mgr.recordLiveAssistantStart()
+	if !opened || am.Role != "assistant" {
+		t.Fatalf("expected fresh assistant turn after steer, got opened=%v", opened)
+	}
+	mgr.recordLiveTextDelta("Inspecting nginx config...")
+
+	snap := mgr.LiveSnapshot()
+	if !snap.Active || snap.SessionPath != "/tmp/sessions/s1.jsonl" {
+		t.Fatalf("unexpected snapshot status: %+v", snap)
+	}
+	if len(snap.Messages) != 4 {
+		t.Fatalf("want 4 messages in chronological order, got %d: %+v", len(snap.Messages), snap.Messages)
+	}
+	if snap.Messages[0].Role != "user" || snap.Messages[0].Content != "initial task" {
+		t.Fatalf("unexpected msg[0]: %+v", snap.Messages[0])
+	}
+	if snap.Messages[1].Role != "assistant" || snap.Messages[1].Content != "Checking README..." || len(snap.Messages[1].ToolCalls) != 1 || snap.Messages[1].ToolCalls[0].Result != "ok" {
+		t.Fatalf("unexpected msg[1]: %+v", snap.Messages[1])
+	}
+	if snap.Messages[2].Role != "user" || snap.Messages[2].Content != "also check nginx" {
+		t.Fatalf("unexpected msg[2]: %+v", snap.Messages[2])
+	}
+	if snap.Messages[3].Role != "assistant" || snap.Messages[3].Content != "Inspecting nginx config..." {
+		t.Fatalf("unexpected msg[3]: %+v", snap.Messages[3])
+	}
+}
+
+func TestAbortUnblocksAllPendingUIAndResetsState(t *testing.T) {
+	mgr := NewManager(nil, nil, t.TempDir())
+	mgr.activePrompt.Store(true)
+	mgr.beginLiveTurn("running", nil)
+
+	confCh := make(chan bool, 1)
+	inCh := make(chan string, 1)
+	askCh := make(chan []omprpc.AskAnswer, 1)
+	formCh := make(chan map[string]json.RawMessage, 1)
+
+	mgr.mu.Lock()
+	mgr.confirmations["c1"] = confCh
+	mgr.pendingInputs["i1"] = inCh
+	mgr.pendingAsks["a1"] = askCh
+	mgr.pendingForms["f1"] = formCh
+	mgr.mu.Unlock()
+
+	mgr.setPendingApproval(&ApprovalRequest{ID: "c1", Title: "Approve"})
+	mgr.setPendingForm(&PendingFormRequest{ID: "f1", HTML: "<form></form>"})
+
+	if _, err := mgr.Abort(context.Background()); err != nil {
+		t.Fatalf("Abort returned error: %v", err)
+	}
+
+	if _, ok := <-confCh; ok {
+		t.Fatal("expected confirmations channel closed on Abort")
+	}
+	if _, ok := <-inCh; ok {
+		t.Fatal("expected pendingInputs channel closed on Abort")
+	}
+	if _, ok := <-askCh; ok {
+		t.Fatal("expected pendingAsks channel closed on Abort")
+	}
+	if _, ok := <-formCh; ok {
+		t.Fatal("expected pendingForms channel closed on Abort")
+	}
+
+	snap := mgr.LiveSnapshot()
+	if snap.Active || len(snap.Messages) != 0 || snap.PendingApproval != nil || snap.PendingForm != nil {
+		t.Fatalf("expected live turn cleared after Abort, got %+v", snap)
 	}
 }

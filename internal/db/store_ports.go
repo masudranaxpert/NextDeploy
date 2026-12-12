@@ -166,7 +166,7 @@ func scanAllocatedPorts(rows *sql.Rows) ([]AllocatedPort, error) {
 
 // ListAllocatedPorts returns all active host port allocations.
 func (s *Store) ListAllocatedPorts(ctx context.Context) ([]AllocatedPort, error) {
-	rows, err := s.db.QueryContext(ctx,
+	rows, err := s.reader().QueryContext(ctx,
 		`SELECT port, bind_ip, app_id, service, protocol, direct, created_at FROM allocated_ports ORDER BY port ASC`)
 	if err != nil {
 		return nil, err
@@ -177,7 +177,7 @@ func (s *Store) ListAllocatedPorts(ctx context.Context) ([]AllocatedPort, error)
 
 // GetAppAllocatedPorts returns all host ports allocated to a specific app.
 func (s *Store) GetAppAllocatedPorts(ctx context.Context, appID string) ([]AllocatedPort, error) {
-	rows, err := s.db.QueryContext(ctx,
+	rows, err := s.reader().QueryContext(ctx,
 		`SELECT port, bind_ip, app_id, service, protocol, direct, created_at FROM allocated_ports WHERE app_id = ? ORDER BY port ASC`,
 		appID)
 	if err != nil {
@@ -191,7 +191,7 @@ func (s *Store) GetAppAllocatedPorts(ctx context.Context, appID string) ([]Alloc
 func (s *Store) GetPortAllocation(ctx context.Context, port int) (*AllocatedPort, error) {
 	var p AllocatedPort
 	var created string
-	err := s.db.QueryRowContext(ctx,
+	err := s.reader().QueryRowContext(ctx,
 		`SELECT port, bind_ip, app_id, service, protocol, direct, created_at FROM allocated_ports WHERE port = ?`,
 		port).Scan(&p.Port, &p.BindIP, &p.AppID, &p.Service, &p.Protocol, &p.Direct, &created)
 	if errors.Is(err, sql.ErrNoRows) {

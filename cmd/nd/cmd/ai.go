@@ -42,6 +42,12 @@ func RunAI(cl *client.Client, args []string) error {
 			return err
 		}
 		return runAIEnable(cl, version, wait, jsonOut)
+	case "update", "upgrade":
+		version, wait, err := parseAIEnableFlags(clean)
+		if err != nil {
+			return err
+		}
+		return runAIUpdate(cl, version, wait, jsonOut)
 	case "disable", "uninstall", "off":
 		purge, yes, err := parseAIDisableFlags(clean)
 		if err != nil {
@@ -54,12 +60,14 @@ func RunAI(cl *client.Client, args []string) error {
 }
 
 func printAIHelp() {
-	fmt.Println("Usage: nd ai [status|enable|disable] [--json]")
-	fmt.Println("\nThe AI assistant is optional. Enabling it downloads the omp engine (about 250 MB)")
+	fmt.Println("Usage: nd ai [status|enable|update|disable] [--json]")
+	fmt.Println("\nThe AI assistant is optional. Enabling it downloads the omp engine (~300 MB)")
 	fmt.Println("into the panel's data directory; disabling it removes the engine again.")
 	fmt.Println("\n  status                      Whether AI is on, the engine version and disk use")
 	fmt.Println("  enable [--version vX.Y.Z]   Turn AI on and download the engine (default: the version")
 	fmt.Println("                              this panel is tested with); --no-wait returns at once")
+	fmt.Println("  update [--version vX.Y.Z]   Update the omp engine (pass --version latest for newest);")
+	fmt.Println("                              --no-wait returns at once")
 	fmt.Println("  disable [--yes]             Turn AI off and delete the engine and the tools it downloaded.")
 	fmt.Println("                              Chats, logins and API keys are kept")
 	fmt.Println("  disable --purge --yes       Also delete chats, logins and stored API keys")
@@ -99,17 +107,19 @@ func parseAIDisableFlags(args []string) (purge, yes bool, err error) {
 }
 
 type aiPluginStatus struct {
-	Enabled    bool   `json:"enabled"`
-	Installed  bool   `json:"installed"`
-	Installing bool   `json:"installing"`
-	Wanted     bool   `json:"wanted"`
-	Version    string `json:"version"`
-	Target     string `json:"target"`
-	Source     string `json:"source"`
-	DiskMB     int64  `json:"disk_mb"`
-	Arch       string `json:"arch"`
-	Error      string `json:"error"`
-	Progress   int    `json:"progress"`
+	Enabled         bool   `json:"enabled"`
+	Installed       bool   `json:"installed"`
+	Installing      bool   `json:"installing"`
+	Wanted          bool   `json:"wanted"`
+	Version         string `json:"version"`
+	Target          string `json:"target"`
+	Source          string `json:"source"`
+	DiskMB          int64  `json:"disk_mb"`
+	Arch            string `json:"arch"`
+	Error           string `json:"error"`
+	Progress        int    `json:"progress"`
+	LatestVersion   string `json:"latest_version"`
+	UpdateAvailable bool   `json:"update_available"`
 }
 
 func aiCall(cl *client.Client, method, path string, body any) (aiPluginStatus, []byte, error) {
@@ -146,6 +156,9 @@ func printAIStatus(st aiPluginStatus) {
 		}
 		fmt.Printf("AI assistant: %s\n", ui.Bold("on"))
 		fmt.Printf("Engine:       omp %s\n", ver)
+		if st.UpdateAvailable && st.LatestVersion != "" {
+			fmt.Printf("Update:       omp %s available (run 'nd ai update')\n", st.LatestVersion)
+		}
 		fmt.Printf("Disk used:    %d MB\n", st.DiskMB)
 	case st.Wanted:
 		fmt.Println("AI assistant: on, but the engine is missing. Run 'nd ai enable' to download it.")
@@ -158,7 +171,7 @@ func printAIStatus(st aiPluginStatus) {
 }
 
 func runAIStatus(cl *client.Client, jsonOut bool) error {
-	st, data, err := aiCall(cl, "GET", "/api/v1/ai/plugin", nil)
+	st, data, err := aiCall(cl, "GET", "/api/v1/ai/plugin?check=1", nil)
 	if err != nil {
 		return err
 	}
@@ -171,7 +184,15 @@ func runAIStatus(cl *client.Client, jsonOut bool) error {
 }
 
 func runAIEnable(cl *client.Client, version string, wait, jsonOut bool) error {
-	st, data, err := aiCall(cl, "POST", "/api/v1/ai/plugin/enable", map[string]string{"version": version})
+	return runAIInstallOrUpdate(cl, "/api/v1/ai/plugin/enable", version, wait, jsonOut)
+}
+
+func runAIUpdate(cl *client.Client, version string, wait, jsonOut bool) error {
+	return runAIInstallOrUpdate(cl, "/api/v1/ai/plugin/update", version, wait, jsonOut)
+}
+
+func runAIInstallOrUpdate(cl *client.Client, endpoint, version string, wait, jsonOut bool) error {
+	st, data, err := aiCall(cl, "POST", endpoint, map[string]string{"version": version})
 	if err != nil {
 		return err
 	}

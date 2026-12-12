@@ -24,17 +24,18 @@
       (function () {
         var p = location.pathname;
         if (p === '/login' || p === '/setup') return;
+        if ((p === '/' || p === '') && !/(?:^|;\s*)nd_logged_in=1(?:\s*;|$)/.test(document.cookie)) return;
         window.__ndBoot = fetch('/api/panel/bootstrap', {
           credentials: 'same-origin',
           headers: { Accept: 'application/json', 'X-Requested-With': 'XMLHttpRequest', 'X-NextDeploy-Client': 'spa' }
         }).catch(function () { return null; });
       })();
     </script>
-    <script type="module" crossorigin src="/assets/index-BBuvfl0n.js"></script>
+    <script type="module" crossorigin src="/assets/index-BbIN3YWI.js"></script>
     <link rel="modulepreload" crossorigin href="/assets/rolldown-runtime-XKyaHtl9.js">
     <link rel="modulepreload" crossorigin href="/assets/vendor-react-ixsxrSoA.js">
-    <link rel="modulepreload" crossorigin href="/assets/vendor-ui-Csvf7UtK.js">
-    <link rel="stylesheet" crossorigin href="/assets/index-BO2wmuuu.css">
+    <link rel="modulepreload" crossorigin href="/assets/vendor-ui-DLT3GTa7.js">
+    <link rel="stylesheet" crossorigin href="/assets/index-P6zy_PQr.css">
   </head>
   <body class="bg-[#09090b] text-[#fafafa] antialiased selection:bg-orange-500/30 selection:text-orange-200">
     <div id="root">

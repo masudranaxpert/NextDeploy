@@ -54,7 +54,7 @@ func (s *Store) GetMigrateExport(ctx context.Context, id int64) (MigrateExport, 
 	var row MigrateExport
 	var created, expires string
 	var downloaded sql.NullString
-	err := s.db.QueryRowContext(ctx,
+	err := s.reader().QueryRowContext(ctx,
 		`SELECT id, status, COALESCE(token,''), COALESCE(token_hash,''), COALESCE(bundle_path,''), COALESCE(work_dir,''),
 		        COALESCE(app_ids_json,'[]'), COALESCE(estimated_bytes,0), COALESCE(size_bytes,0),
 		        COALESCE(progress_log,''), COALESCE(error,''), created_at, expires_at, downloaded_at
@@ -77,7 +77,7 @@ func (s *Store) GetMigrateExportByTokenHash(ctx context.Context, hash string) (M
 	var row MigrateExport
 	var created, expires string
 	var downloaded sql.NullString
-	err := s.db.QueryRowContext(ctx,
+	err := s.reader().QueryRowContext(ctx,
 		`SELECT id, status, COALESCE(token,''), COALESCE(token_hash,''), COALESCE(bundle_path,''), COALESCE(work_dir,''),
 		        COALESCE(app_ids_json,'[]'), COALESCE(estimated_bytes,0), COALESCE(size_bytes,0),
 		        COALESCE(progress_log,''), COALESCE(error,''), created_at, expires_at, downloaded_at
@@ -147,7 +147,7 @@ func (s *Store) ExpireMigrateExport(ctx context.Context, id int64) error {
 
 func (s *Store) HasRunningMigrateExport(ctx context.Context) (bool, error) {
 	var n int
-	err := s.db.QueryRowContext(ctx,
+	err := s.reader().QueryRowContext(ctx,
 		`SELECT COUNT(*) FROM migrate_exports WHERE status = ?`, MigrateExportRunning).Scan(&n)
 	return n > 0, err
 }
@@ -162,7 +162,7 @@ func (s *Store) DeleteMigrateExport(ctx context.Context, id int64) (MigrateExpor
 }
 
 func (s *Store) ListSupersededMigrateExports(ctx context.Context, keepID int64) ([]MigrateExport, error) {
-	rows, err := s.db.QueryContext(ctx,
+	rows, err := s.reader().QueryContext(ctx,
 		`SELECT id, status, COALESCE(token,''), COALESCE(token_hash,''), COALESCE(bundle_path,''), COALESCE(work_dir,''),
 		        COALESCE(app_ids_json,'[]'), COALESCE(estimated_bytes,0), COALESCE(size_bytes,0),
 		        COALESCE(progress_log,''), COALESCE(error,''), created_at, expires_at, downloaded_at
@@ -179,7 +179,7 @@ func (s *Store) GetRunningMigrateExport(ctx context.Context) (MigrateExport, err
 	var row MigrateExport
 	var created, expires string
 	var downloaded sql.NullString
-	err := s.db.QueryRowContext(ctx,
+	err := s.reader().QueryRowContext(ctx,
 		`SELECT id, status, COALESCE(token,''), COALESCE(token_hash,''), COALESCE(bundle_path,''), COALESCE(work_dir,''),
 		        COALESCE(app_ids_json,'[]'), COALESCE(estimated_bytes,0), COALESCE(size_bytes,0),
 		        COALESCE(progress_log,''), COALESCE(error,''), created_at, expires_at, downloaded_at
@@ -199,7 +199,7 @@ func (s *Store) GetRunningMigrateExport(ctx context.Context) (MigrateExport, err
 }
 
 func (s *Store) ListRunningMigrateExports(ctx context.Context) ([]MigrateExport, error) {
-	rows, err := s.db.QueryContext(ctx,
+	rows, err := s.reader().QueryContext(ctx,
 		`SELECT id, status, COALESCE(token,''), COALESCE(token_hash,''), COALESCE(bundle_path,''), COALESCE(work_dir,''),
 		        COALESCE(app_ids_json,'[]'), COALESCE(estimated_bytes,0), COALESCE(size_bytes,0),
 		        COALESCE(progress_log,''), COALESCE(error,''), created_at, expires_at, downloaded_at
@@ -213,7 +213,7 @@ func (s *Store) ListRunningMigrateExports(ctx context.Context) ([]MigrateExport,
 
 func (s *Store) ListActiveMigrateBundleExports() ([]MigrateExport, error) {
 	now := time.Now().UTC().Format(time.RFC3339)
-	rows, err := s.db.Query(
+	rows, err := s.reader().Query(
 		`SELECT id, status, COALESCE(token,''), COALESCE(token_hash,''), COALESCE(bundle_path,''), COALESCE(work_dir,''),
 		        COALESCE(app_ids_json,'[]'), COALESCE(estimated_bytes,0), COALESCE(size_bytes,0),
 		        COALESCE(progress_log,''), COALESCE(error,''), created_at, expires_at, downloaded_at
@@ -230,7 +230,7 @@ func (s *Store) ListRecentMigrateExports(ctx context.Context, limit int) ([]Migr
 	if limit <= 0 {
 		limit = 10
 	}
-	rows, err := s.db.QueryContext(ctx,
+	rows, err := s.reader().QueryContext(ctx,
 		`SELECT id, status, COALESCE(token,''), COALESCE(token_hash,''), COALESCE(bundle_path,''), COALESCE(work_dir,''),
 		        COALESCE(app_ids_json,'[]'), COALESCE(estimated_bytes,0), COALESCE(size_bytes,0),
 		        COALESCE(progress_log,''), COALESCE(error,''), created_at, expires_at, downloaded_at
@@ -244,7 +244,7 @@ func (s *Store) ListRecentMigrateExports(ctx context.Context, limit int) ([]Migr
 
 func (s *Store) ListExpiredMigrateExports() ([]MigrateExport, error) {
 	now := time.Now().UTC().Format(time.RFC3339)
-	rows, err := s.db.Query(
+	rows, err := s.reader().Query(
 		`SELECT id, status, COALESCE(token,''), COALESCE(token_hash,''), COALESCE(bundle_path,''), COALESCE(work_dir,''),
 		        COALESCE(app_ids_json,'[]'), COALESCE(estimated_bytes,0), COALESCE(size_bytes,0),
 		        COALESCE(progress_log,''), COALESCE(error,''), created_at, expires_at, downloaded_at

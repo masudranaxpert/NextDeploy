@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"os"
 	"panel/internal/perflog"
+	"regexp"
 	"strconv"
 	"strings"
 	"sync"
@@ -23,25 +24,37 @@ import (
 	"github.com/gofiber/fiber/v2"
 )
 
-// ServeSPA serves the embedded React SPA index.html for client-side routing.
-func (p *Panel) ServeSPA(c *fiber.Ctx) error {
-	var body []byte
+var spaEntryScriptPattern = regexp.MustCompile(`/assets/(index-[^"'\s>]+\.js)`)
+
+func (p *Panel) spaIndexHTMLBytes() []byte {
 	if len(p.SPAIndexHTML) > 0 {
-		body = p.SPAIndexHTML
-	} else {
-		// Fallback to reading from disk during local dev if not embedded
-		for _, candidate := range []string{"web/dist/index.html", "dist/index.html", "index.html"} {
-			if b, err := os.ReadFile(candidate); err == nil && len(b) > 0 {
-				body = b
-				break
-			}
+		return p.SPAIndexHTML
+	}
+	// Fallback to reading from disk during local dev if not embedded
+	for _, candidate := range []string{"web/dist/index.html", "dist/index.html", "index.html"} {
+		if b, err := os.ReadFile(candidate); err == nil && len(b) > 0 {
+			return b
 		}
 	}
+	return nil
+}
+
+// ServeSPA serves the embedded React SPA index.html for client-side routing.
+func (p *Panel) ServeSPA(c *fiber.Ctx) error {
+	if c.Path() == "/" && p.DB != nil {
+		if needsSetup, err := p.setupRedirectNeeded(c.UserContext()); err == nil && needsSetup {
+			return c.Redirect("/setup")
+		}
+	}
+
+	body := p.spaIndexHTMLBytes()
 	if len(body) == 0 {
 		return c.Status(fiber.StatusServiceUnavailable).SendString("NextDeploy UI bundle not found. Run 'npm run build' first.")
 	}
 
-	c.Set("Cache-Control", "no-cache")
+	c.Set("Cache-Control", "no-store, no-cache, must-revalidate, max-age=0")
+	c.Set("Pragma", "no-cache")
+	c.Set("CDN-Cache-Control", "no-store")
 	sum := sha256.Sum256(body)
 	tag := hex.EncodeToString(sum[:6])
 	etag := `W/"` + tag + `"`
@@ -104,8 +117,16 @@ var (
 // after an update instead of failing on a chunk that no longer exists. GET /api/panel/version
 func (p *Panel) SPAVersion(c *fiber.Ctx) error {
 	c.Set("Cache-Control", "no-store")
-	sum := sha256.Sum256(p.SPAIndexHTML)
-	return c.JSON(fiber.Map{"build": hex.EncodeToString(sum[:6])})
+	body := p.spaIndexHTMLBytes()
+	sum := sha256.Sum256(body)
+	entry := ""
+	if m := spaEntryScriptPattern.FindSubmatch(body); len(m) > 1 {
+		entry = string(m[1])
+	}
+	return c.JSON(fiber.Map{
+		"build": hex.EncodeToString(sum[:6]),
+		"entry": entry,
+	})
 }
 
 // SPABootstrap returns a unified JSON payload for the React SPA control plane.

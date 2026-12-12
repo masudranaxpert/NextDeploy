@@ -15,6 +15,7 @@ import {
 } from 'lucide-react';
 import { toast } from 'sonner';
 
+import { copyToClipboard } from '@/lib/clipboard';
 import { requestJson } from '@/lib/api/http';
 import { cn } from '@/lib/utils';
 import type { CopilotSecret, LoginProvider, OAuthPrompt, ProvidersConfig } from './types';
@@ -30,8 +31,28 @@ interface ProviderAuthModalProps {
   onStartOAuth: (providerId: string) => void;
   onSubmitOAuthInput: (id: string, value: string) => Promise<boolean>;
   onRemoveProvider: (providerId: string) => Promise<void>;
-  initialTab?: 'providers' | 'secrets';
+  onSaveProviders?: (keys: Record<string, string>) => Promise<boolean>;
+  initialTab?: 'providers' | 'apikeys' | 'secrets';
 }
+
+const BYOK_FIELDS: Array<{
+  key: string;
+  statusKey: string;
+  label: string;
+  placeholder: string;
+  isSecret: boolean;
+}> = [
+  { key: 'anthropic_api_key', statusKey: 'anthropic', label: 'Anthropic', placeholder: 'sk-ant-...', isSecret: true },
+  { key: 'openai_api_key', statusKey: 'openai', label: 'OpenAI', placeholder: 'sk-...', isSecret: true },
+  { key: 'gemini_api_key', statusKey: 'gemini', label: 'Google Gemini', placeholder: 'AIza...', isSecret: true },
+  { key: 'openrouter_api_key', statusKey: 'openrouter', label: 'OpenRouter', placeholder: 'sk-or-...', isSecret: true },
+  { key: 'deepseek_api_key', statusKey: 'deepseek', label: 'DeepSeek', placeholder: 'sk-...', isSecret: true },
+  { key: 'xai_api_key', statusKey: 'xai', label: 'xAI (Grok)', placeholder: 'xai-...', isSecret: true },
+  { key: 'groq_api_key', statusKey: 'groq', label: 'Groq', placeholder: 'gsk_...', isSecret: true },
+  { key: 'mistral_api_key', statusKey: 'mistral', label: 'Mistral', placeholder: 'API key...', isSecret: true },
+  { key: 'custom_base_url', statusKey: 'custom_base_url', label: 'Custom OpenAI Base URL', placeholder: 'https://api.example.com/v1', isSecret: false },
+  { key: 'ollama_host', statusKey: 'ollama', label: 'Ollama Host', placeholder: 'http://127.0.0.1:11434', isSecret: false },
+];
 
 const btn =
   'inline-flex h-10 items-center justify-center gap-1.5 rounded-[4px] px-4 text-[13px] md:h-9 md:px-3.5 transition-colors outline-none focus-visible:ring-2 focus-visible:ring-ring/60 disabled:pointer-events-none disabled:opacity-50';
@@ -47,12 +68,15 @@ export const ProviderAuthModal: React.FC<ProviderAuthModalProps> = ({
   onStartOAuth,
   onSubmitOAuthInput,
   onRemoveProvider,
+  onSaveProviders,
   initialTab = 'providers',
 }) => {
-  const [activeTab, setActiveTab] = useState<'providers' | 'secrets'>(initialTab);
+  const [activeTab, setActiveTab] = useState<'providers' | 'apikeys' | 'secrets'>(initialTab);
   const [query, setQuery] = useState('');
   const [busy, setBusy] = useState<string | null>(null);
   const [code, setCode] = useState('');
+  const [apiKeyDrafts, setApiKeyDrafts] = useState<Record<string, string>>({});
+  const [revealedApiKeys, setRevealedApiKeys] = useState<Record<string, boolean>>({});
 
   // Secrets management state
   const [secrets, setSecrets] = useState<CopilotSecret[]>([]);
@@ -62,14 +86,23 @@ export const ProviderAuthModal: React.FC<ProviderAuthModalProps> = ({
   const [showNewVal, setShowNewVal] = useState(false);
   const [revealedSecrets, setRevealedSecrets] = useState<Record<string, boolean>>({});
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
+  const copyTimerRef = React.useRef<number | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (copyTimerRef.current !== null) window.clearTimeout(copyTimerRef.current);
+    };
+  }, []);
 
   useEffect(() => {
     if (oauthPrompt || oauthError) setBusy(null);
   }, [oauthPrompt, oauthError]);
 
   useEffect(() => {
-    setBusy(null);
-  }, [loginProviders]);
+    if (!busy || oauthPrompt) return;
+    const matched = loginProviders.find((p) => p.id === busy);
+    if (matched?.authenticated) setBusy(null);
+  }, [loginProviders, busy, oauthPrompt]);
 
   useEffect(() => {
     if (!isOpen) return;
@@ -185,13 +218,33 @@ export const ProviderAuthModal: React.FC<ProviderAuthModalProps> = ({
   };
 
   const handleCopySecret = async (name: string, value: string) => {
-    try {
-      await navigator.clipboard.writeText(value);
+    const ok = await copyToClipboard(value);
+    if (ok) {
       setCopiedKey(name);
       toast.success(`Copied ${name} to clipboard`);
-      setTimeout(() => setCopiedKey(null), 2000);
-    } catch {
+      if (copyTimerRef.current !== null) window.clearTimeout(copyTimerRef.current);
+      copyTimerRef.current = window.setTimeout(() => setCopiedKey(null), 2000);
+    } else {
       toast.error('Could not copy to clipboard');
+    }
+  };
+
+  const handleSaveApiKey = async (fieldKey: string, label: string, overrideValue?: string) => {
+    if (!onSaveProviders) return;
+    const val = overrideValue !== undefined ? overrideValue : (apiKeyDrafts[fieldKey] || '').trim();
+    if (overrideValue === undefined && !val) {
+      toast.error(`Enter a ${label} value first`);
+      return;
+    }
+    setBusy(`key-${fieldKey}`);
+    try {
+      const ok = await onSaveProviders({ [fieldKey]: val });
+      if (ok) {
+        toast.success(val ? `Saved ${label}` : `Cleared ${label}`);
+        setApiKeyDrafts((prev) => ({ ...prev, [fieldKey]: '' }));
+      }
+    } finally {
+      setBusy(null);
     }
   };
 
@@ -201,6 +254,7 @@ export const ProviderAuthModal: React.FC<ProviderAuthModalProps> = ({
 
   return (
     <div
+      onClick={onClose}
       className="fixed inset-0 z-50 flex items-end justify-center bg-black/60 backdrop-blur-sm sm:items-center sm:p-4"
     >
       <div
@@ -252,6 +306,22 @@ export const ProviderAuthModal: React.FC<ProviderAuthModalProps> = ({
           <button
             type="button"
             role="tab"
+            aria-selected={activeTab === 'apikeys'}
+            onClick={() => setActiveTab('apikeys')}
+            className={cn(
+              'relative ml-4 flex items-center gap-2 border-b-2 py-2.5 text-[13px] font-medium transition-colors',
+              activeTab === 'apikeys'
+                ? 'border-primary text-foreground'
+                : 'border-transparent text-muted-foreground hover:text-foreground'
+            )}
+          >
+            <KeyRoundIcon className="size-3.5" />
+            <span>API Keys (BYOK)</span>
+          </button>
+
+          <button
+            type="button"
+            role="tab"
             aria-selected={activeTab === 'secrets'}
             onClick={() => setActiveTab('secrets')}
             className={cn(
@@ -298,7 +368,7 @@ export const ProviderAuthModal: React.FC<ProviderAuthModalProps> = ({
                 </div>
               )}
 
-              {oauthPrompt && (oauthPrompt.url || oauthPrompt.launchUrl || oauthPrompt.title || oauthPrompt.instructions) && (
+              {oauthPrompt && (oauthPrompt.id || oauthPrompt.url || oauthPrompt.launchUrl || oauthPrompt.title || oauthPrompt.instructions) && (
                 <form onSubmit={submitCode} className="glass-control flex flex-col gap-2 rounded-[6px] p-3">
                   <p className="whitespace-pre-line text-[13px] font-medium">{oauthPrompt.title || 'Finish signing in'}</p>
                   {oauthPrompt.instructions && <p className="text-[12px] text-muted-foreground">{oauthPrompt.instructions}</p>}
@@ -312,7 +382,7 @@ export const ProviderAuthModal: React.FC<ProviderAuthModalProps> = ({
                       Open the sign-in page <ExternalLinkIcon className="size-3.5" />
                     </a>
                   )}
-                  {oauthPrompt.title && oauthPrompt.id && (
+                  {oauthPrompt.id && (
                     <div className="flex gap-2">
                       <input
                         type={oauthPrompt.secret ? 'password' : 'text'}
@@ -413,6 +483,88 @@ export const ProviderAuthModal: React.FC<ProviderAuthModalProps> = ({
                   </ul>
                 )}
               </section>
+              <section className="flex items-center justify-between rounded-[6px] border border-border/50 px-3 py-2 text-[12px] text-muted-foreground">
+                <span>Prefer your own API key or Ollama endpoint?</span>
+                <button
+                  type="button"
+                  onClick={() => setActiveTab('apikeys')}
+                  className="font-medium text-foreground underline underline-offset-2 hover:text-primary cursor-pointer"
+                >
+                  Configure API Keys
+                </button>
+              </section>
+            </div>
+          )}
+
+          {/* TAB 2: API KEYS (BYOK) */}
+          {activeTab === 'apikeys' && (
+            <div className="flex flex-col gap-3">
+              <p className="text-[12px] text-muted-foreground">
+                Bring your own API keys or custom endpoints. Saving restarts the agent engine cleanly with updated credentials.
+              </p>
+              <ul className="flex flex-col gap-2">
+                {BYOK_FIELDS.map((field) => {
+                  const st = status(field.statusKey);
+                  const draft = apiKeyDrafts[field.key] ?? '';
+                  const isBusy = busy === `key-${field.key}`;
+                  const revealed = !!revealedApiKeys[field.key];
+                  return (
+                    <li key={field.key} className="glass-control flex flex-col gap-2 rounded-[6px] p-3">
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-[13px] font-medium">{field.label}</span>
+                        {st?.configured ? (
+                          <div className="flex items-center gap-2">
+                            <span className="rounded bg-emerald-500/10 px-1.5 py-0.5 font-mono text-[10.5px] text-emerald-400">
+                              {st.maskedKey || st.host || 'Configured'}
+                            </span>
+                            <button
+                              type="button"
+                              disabled={isBusy || !onSaveProviders}
+                              onClick={() => void handleSaveApiKey(field.key, field.label, '')}
+                              className="text-[11px] text-muted-foreground hover:text-destructive cursor-pointer"
+                            >
+                              Clear
+                            </button>
+                          </div>
+                        ) : (
+                          <span className="text-[11px] text-muted-foreground">Not set</span>
+                        )}
+                      </div>
+                      <div className="flex gap-2">
+                        <div className="relative min-w-0 flex-1">
+                          <input
+                            type={field.isSecret && !revealed ? 'password' : 'text'}
+                            spellCheck={false}
+                            autoComplete="off"
+                            value={draft}
+                            onChange={(e) => setApiKeyDrafts((prev) => ({ ...prev, [field.key]: e.target.value }))}
+                            placeholder={st?.configured ? 'Enter new value to replace…' : field.placeholder}
+                            className="h-9 w-full rounded-[4px] bg-background/60 pl-2.5 pr-8 font-mono text-[12px] outline-none placeholder:font-sans placeholder:text-muted-foreground"
+                          />
+                          {field.isSecret && (
+                            <button
+                              type="button"
+                              onClick={() => setRevealedApiKeys((prev) => ({ ...prev, [field.key]: !prev[field.key] }))}
+                              aria-label={revealed ? `Hide ${field.label}` : `Show ${field.label}`}
+                              className="absolute right-2 top-1/2 -translate-y-1/2 text-muted-foreground hover:text-foreground"
+                            >
+                              {revealed ? <EyeOffIcon className="size-3.5" /> : <EyeIcon className="size-3.5" />}
+                            </button>
+                          )}
+                        </div>
+                        <button
+                          type="button"
+                          disabled={!draft.trim() || isBusy || !onSaveProviders}
+                          onClick={() => void handleSaveApiKey(field.key, field.label)}
+                          className={cn(btn, 'glass-chosen h-9 shrink-0 px-3 text-[12px]')}
+                        >
+                          {isBusy ? <Loader2Icon className="size-3.5 animate-spin" /> : 'Save'}
+                        </button>
+                      </div>
+                    </li>
+                  );
+                })}
+              </ul>
             </div>
           )}
 
@@ -550,6 +702,88 @@ export const ProviderAuthModal: React.FC<ProviderAuthModalProps> = ({
                   </ul>
                 )}
               </section>
+              <section className="flex items-center justify-between rounded-[6px] border border-border/50 px-3 py-2 text-[12px] text-muted-foreground">
+                <span>Prefer your own API key or Ollama endpoint?</span>
+                <button
+                  type="button"
+                  onClick={() => setActiveTab('apikeys')}
+                  className="font-medium text-foreground underline underline-offset-2 hover:text-primary cursor-pointer"
+                >
+                  Configure API Keys
+                </button>
+              </section>
+            </div>
+          )}
+
+          {/* TAB 2: API KEYS (BYOK) */}
+          {activeTab === 'apikeys' && (
+            <div className="flex flex-col gap-3">
+              <p className="text-[12px] text-muted-foreground">
+                Bring your own API keys or custom endpoints. Saving restarts the agent engine cleanly with updated credentials.
+              </p>
+              <ul className="flex flex-col gap-2">
+                {BYOK_FIELDS.map((field) => {
+                  const st = status(field.statusKey);
+                  const draft = apiKeyDrafts[field.key] ?? '';
+                  const isBusy = busy === `key-${field.key}`;
+                  const revealed = !!revealedApiKeys[field.key];
+                  return (
+                    <li key={field.key} className="glass-control flex flex-col gap-2 rounded-[6px] p-3">
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-[13px] font-medium">{field.label}</span>
+                        {st?.configured ? (
+                          <div className="flex items-center gap-2">
+                            <span className="rounded bg-emerald-500/10 px-1.5 py-0.5 font-mono text-[10.5px] text-emerald-400">
+                              {st.maskedKey || st.host || 'Configured'}
+                            </span>
+                            <button
+                              type="button"
+                              disabled={isBusy || !onSaveProviders}
+                              onClick={() => void handleSaveApiKey(field.key, field.label, '')}
+                              className="text-[11px] text-muted-foreground hover:text-destructive cursor-pointer"
+                            >
+                              Clear
+                            </button>
+                          </div>
+                        ) : (
+                          <span className="text-[11px] text-muted-foreground">Not set</span>
+                        )}
+                      </div>
+                      <div className="flex gap-2">
+                        <div className="relative min-w-0 flex-1">
+                          <input
+                            type={field.isSecret && !revealed ? 'password' : 'text'}
+                            spellCheck={false}
+                            autoComplete="off"
+                            value={draft}
+                            onChange={(e) => setApiKeyDrafts((prev) => ({ ...prev, [field.key]: e.target.value }))}
+                            placeholder={st?.configured ? 'Enter new value to replace…' : field.placeholder}
+                            className="h-9 w-full rounded-[4px] bg-background/60 pl-2.5 pr-8 font-mono text-[12px] outline-none placeholder:font-sans placeholder:text-muted-foreground"
+                          />
+                          {field.isSecret && (
+                            <button
+                              type="button"
+                              onClick={() => setRevealedApiKeys((prev) => ({ ...prev, [field.key]: !prev[field.key] }))}
+                              aria-label={revealed ? `Hide ${field.label}` : `Show ${field.label}`}
+                              className="absolute right-2 top-1/2 -translate-y-1/2 text-muted-foreground hover:text-foreground"
+                            >
+                              {revealed ? <EyeOffIcon className="size-3.5" /> : <EyeIcon className="size-3.5" />}
+                            </button>
+                          )}
+                        </div>
+                        <button
+                          type="button"
+                          disabled={!draft.trim() || isBusy || !onSaveProviders}
+                          onClick={() => void handleSaveApiKey(field.key, field.label)}
+                          className={cn(btn, 'glass-chosen h-9 shrink-0 px-3 text-[12px]')}
+                        >
+                          {isBusy ? <Loader2Icon className="size-3.5 animate-spin" /> : 'Save'}
+                        </button>
+                      </div>
+                    </li>
+                  );
+                })}
+              </ul>
             </div>
           )}
         </div>

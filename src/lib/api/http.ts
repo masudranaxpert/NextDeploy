@@ -19,8 +19,11 @@ const DEFAULT_HEADERS: Record<string, string> = {
 };
 
 /** Turns a fetch Response into the ApiResult shape used everywhere in the client. */
-export async function resultFromResponse<T = Record<string, unknown>>(res: Response): Promise<ApiResult<T>> {
-  if (res.status === 401 && typeof window !== 'undefined') {
+export async function resultFromResponse<T = Record<string, unknown>>(
+  res: Response,
+  opts?: { suppressUnauthorizedEvent?: boolean }
+): Promise<ApiResult<T>> {
+  if (res.status === 401 && typeof window !== 'undefined' && !opts?.suppressUnauthorizedEvent) {
     // the session ended (or never existed): the app shows the sign-in screen instead of failing quietly
     window.dispatchEvent(new Event('nd:unauthorized'));
   }
@@ -81,7 +84,8 @@ function progressLabel(path: string): string {
   return 'Working…';
 }
 
-const QUIET_PATHS = /^\/(login|logout|setup)\b|\/status|\/heartbeat|\/sessions\b/;
+const QUIET_PATHS = /^\/(login|logout|setup)\b|\/status|\/heartbeat|\/sessions\b|\/api\/v1\/copilot\//;
+const NO_UNAUTH_EVENT_PATHS = /^\/(login|setup)\b|^\/api\/panel\/bootstrap\b/;
 
 export async function requestJson<T = Record<string, unknown>>(
   path: string,
@@ -112,7 +116,9 @@ export async function requestJson<T = Record<string, unknown>>(
       ...options,
       headers,
     });
-    return await resultFromResponse<T>(res);
+    return await resultFromResponse<T>(res, {
+      suppressUnauthorizedEvent: NO_UNAUTH_EVENT_PATHS.test(path),
+    });
   } catch {
     return { ok: false, error: 'Cannot reach the server' } as ApiResult<T>;
   } finally {

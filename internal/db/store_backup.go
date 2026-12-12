@@ -43,7 +43,7 @@ func (s *Store) ListBackupDestinations(ctx context.Context, userID *int64) ([]Ba
 	} else {
 		query = `SELECT id, user_id, name, provider, config, created_at FROM backup_destinations ORDER BY created_at DESC`
 	}
-	rows, err := s.db.QueryContext(ctx, query, args...)
+	rows, err := s.reader().QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -68,7 +68,7 @@ func (s *Store) ListBackupDestinations(ctx context.Context, userID *int64) ([]Ba
 func (s *Store) GetBackupDestination(ctx context.Context, id int64) (BackupDestination, error) {
 	var d BackupDestination
 	var uid sql.NullInt64
-	err := s.db.QueryRowContext(ctx,
+	err := s.reader().QueryRowContext(ctx,
 		`SELECT id, user_id, name, provider, config, created_at FROM backup_destinations WHERE id = ?`, id).
 		Scan(&d.ID, &uid, &d.Name, &d.Provider, &d.Config, &d.CreatedAt)
 	if err != nil {
@@ -105,7 +105,7 @@ func (s *Store) CreateBackupSchedule(ctx context.Context, appID string, destID i
 }
 
 func (s *Store) ListBackupSchedules(ctx context.Context, appID string) ([]BackupSchedule, error) {
-	rows, err := s.db.QueryContext(ctx,
+	rows, err := s.reader().QueryContext(ctx,
 		`SELECT id, app_id, destination_id, backup_type, volume_names, cron_schedule, retention_count, enabled, pause_containers, last_run_at, created_at 
 		FROM backup_schedules WHERE app_id = ? ORDER BY created_at DESC`, appID)
 	if err != nil {
@@ -130,7 +130,7 @@ func (s *Store) ListBackupSchedules(ctx context.Context, appID string) ([]Backup
 func (s *Store) GetBackupSchedule(ctx context.Context, id int64) (*BackupSchedule, error) {
 	var sched BackupSchedule
 	var lastRun sql.NullString
-	err := s.db.QueryRowContext(ctx,
+	err := s.reader().QueryRowContext(ctx,
 		`SELECT id, app_id, destination_id, backup_type, volume_names, cron_schedule, retention_count, enabled, pause_containers, last_run_at, created_at 
 		FROM backup_schedules WHERE id = ?`, id).
 		Scan(&sched.ID, &sched.AppID, &sched.DestinationID, &sched.BackupType, &sched.VolumeNames, &sched.CronExpression, &sched.RetentionCount, &sched.Enabled, &sched.PauseContainers, &lastRun, &sched.CreatedAt)
@@ -211,13 +211,13 @@ func (s *Store) CreateBackupHistory(ctx context.Context, appID string, destID in
 
 func (s *Store) CountBackupHistory(ctx context.Context, appID string) (int, error) {
 	var n int
-	err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM backup_history WHERE app_id = ?`, appID).Scan(&n)
+	err := s.reader().QueryRowContext(ctx, `SELECT COUNT(*) FROM backup_history WHERE app_id = ?`, appID).Scan(&n)
 	return n, err
 }
 
 func (s *Store) AppHasRunningBackup(ctx context.Context, appID string) (bool, error) {
 	var n int
-	err := s.db.QueryRowContext(ctx, `SELECT COUNT(1) FROM backup_history WHERE app_id = ? AND status = 'running'`, appID).Scan(&n)
+	err := s.reader().QueryRowContext(ctx, `SELECT COUNT(1) FROM backup_history WHERE app_id = ? AND status = 'running'`, appID).Scan(&n)
 	return n > 0, err
 }
 
@@ -236,7 +236,7 @@ func (s *Store) ListBackupHistoryPage(ctx context.Context, appID string, limit, 
 	if offset < 0 {
 		offset = 0
 	}
-	rows, err := s.db.QueryContext(ctx,
+	rows, err := s.reader().QueryContext(ctx,
 		`SELECT id, app_id, destination_id, backup_type, volume_name, remote_path, status, error_message, size_bytes, log, created_at, remote_missing, remote_checked_at 
 		FROM backup_history WHERE app_id = ? ORDER BY created_at DESC LIMIT ? OFFSET ?`, appID, limit, offset)
 	if err != nil {
@@ -308,7 +308,7 @@ func (s *Store) ListOldBackupsForPrune(ctx context.Context, appID string, destID
 	if keepCount < 1 {
 		return nil, nil
 	}
-	rows, err := s.db.QueryContext(ctx,
+	rows, err := s.reader().QueryContext(ctx,
 		`SELECT id, app_id, destination_id, backup_type, volume_name, remote_path, status, error_message, size_bytes, log, created_at, remote_missing, remote_checked_at
 		FROM backup_history
 		WHERE id IN (
@@ -368,7 +368,7 @@ func (s *Store) ResetInFlightBackups(ctx context.Context, reason string) (int64,
 func (s *Store) GetBackupHistory(ctx context.Context, id int64) (BackupHistory, error) {
 	var h BackupHistory
 	var errMsg, log sql.NullString
-	err := s.db.QueryRowContext(ctx,
+	err := s.reader().QueryRowContext(ctx,
 		`SELECT id, app_id, destination_id, backup_type, volume_name, remote_path, status, error_message, size_bytes, log, created_at, remote_missing, remote_checked_at 
 		FROM backup_history WHERE id = ?`, id).
 		Scan(&h.ID, &h.AppID, &h.DestinationID, &h.BackupType, &h.VolumeName, &h.RemotePath, &h.Status, &errMsg, &h.SizeBytes, &log, &h.CreatedAt, &h.RemoteMissingCode, &h.RemoteCheckedAt)

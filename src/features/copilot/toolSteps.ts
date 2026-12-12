@@ -77,10 +77,10 @@ export function toolToStep(tc: ToolExecution): Step {
       detail = typeof args.content === 'string' && args.content !== '{}' ? args.content : undefined;
       break;
     case 'read':
-      label = `${running ? 'Reading' : 'Read'} ${base(args.path)}`;
+      label = `${running ? 'Reading' : 'Read'} ${typeof args.path === 'string' && args.path ? base(args.path) : 'file'}`;
       break;
     case 'write':
-      label = `${running ? 'Creating' : 'Created'} ${base(args.path)}`;
+      label = `${running ? 'Creating' : 'Created'} ${typeof args.path === 'string' && args.path ? base(args.path) : 'file'}`;
       if (typeof args.content === 'string' && args.content) {
         detail = args.content.length > 4000 ? args.content.slice(0, 4000) + '\n…' : args.content;
         detailLabel = 'Content';
@@ -88,14 +88,14 @@ export function toolToStep(tc: ToolExecution): Step {
       break;
     case 'execute_bash':
       // NextDeploy host tool: run a command inside a site. Show the command itself, not just the intent.
-      label = intent || `Ran a command in ${args.app_id ?? 'site'}`;
-      hint = trim(String(args.command ?? ''), 90);
-      detail = String(args.command ?? '');
-      detailLabel = args.app_id ? `Command in ${args.app_id}` : 'Command';
+      label = intent || `Ran a command in ${typeof args.app_id === 'string' && args.app_id ? args.app_id : 'site'}`;
+      hint = trim(typeof args.command === 'string' ? args.command : '', 90);
+      detail = typeof args.command === 'string' ? args.command : '';
+      detailLabel = typeof args.app_id === 'string' && args.app_id ? `Command in ${args.app_id}` : 'Command';
       break;
     case 'edit':
     case 'ast_edit':
-      label = `${running ? 'Editing' : 'Edited'} ${base(args.path)}`;
+      label = `${running ? 'Editing' : 'Edited'} ${typeof args.path === 'string' && args.path ? base(args.path) : 'file'}`;
       patch = (typeof details?.diff === 'string' && ompDiffToPatch(details.diff)) || patchFromArgs(args);
       if (!patch && typeof args.input === 'string') {
         detail = args.input; // omp's edit tool takes one `input` text

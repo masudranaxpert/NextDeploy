@@ -28,7 +28,7 @@ func (s *Store) RemoveCollaborator(ctx context.Context, appID string, userID int
 func (s *Store) GetCollaborator(ctx context.Context, appID string, userID int64) (AppCollaborator, error) {
 	var c AppCollaborator
 	var created string
-	err := s.db.QueryRowContext(ctx,
+	err := s.reader().QueryRowContext(ctx,
 		`SELECT app_id, user_id, role, COALESCE(permissions, '[]'), created_at FROM app_collaborators WHERE app_id = ? AND user_id = ?`,
 		appID, userID).Scan(&c.AppID, &c.UserID, &c.Role, &c.Permissions, &created)
 	if err != nil {
@@ -47,7 +47,7 @@ type CollaboratorDetail struct {
 }
 
 func (s *Store) ListCollaboratorsWithUsers(ctx context.Context, appID string) ([]CollaboratorDetail, error) {
-	rows, err := s.db.QueryContext(ctx,
+	rows, err := s.reader().QueryContext(ctx,
 		`SELECT c.user_id, u.username, c.role, COALESCE(c.permissions, '[]'), c.created_at
 		 FROM app_collaborators c
 		 JOIN users u ON u.id = c.user_id
@@ -72,7 +72,7 @@ func (s *Store) ListCollaboratorsWithUsers(ctx context.Context, appID string) ([
 }
 
 func (s *Store) ListCollaborators(ctx context.Context, appID string) ([]AppCollaborator, error) {
-	rows, err := s.db.QueryContext(ctx,
+	rows, err := s.reader().QueryContext(ctx,
 		`SELECT app_id, user_id, role, COALESCE(permissions, '[]'), created_at FROM app_collaborators WHERE app_id = ?`,
 		appID)
 	if err != nil {
@@ -123,7 +123,7 @@ func (s *Store) GetPrivateRegistry(ctx context.Context, id int64) (PrivateRegist
 	var r PrivateRegistry
 	var created string
 	var uid sql.NullInt64
-	err := s.db.QueryRowContext(ctx,
+	err := s.reader().QueryRowContext(ctx,
 		`SELECT id, user_id, name, server_address, username, password_encrypted, created_at FROM private_registries WHERE id = ?`,
 		id).Scan(&r.ID, &uid, &r.Name, &r.ServerAddress, &r.Username, &r.PasswordEncrypted, &created)
 	if err != nil {
@@ -148,7 +148,7 @@ func (s *Store) ListPrivateRegistries(ctx context.Context, userID *int64) ([]Pri
 		query = `SELECT id, user_id, name, server_address, username, password_encrypted, created_at 
 		         FROM private_registries ORDER BY id ASC`
 	}
-	rows, err := s.db.QueryContext(ctx, query, args...)
+	rows, err := s.reader().QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -172,7 +172,7 @@ func (s *Store) ListPrivateRegistries(ctx context.Context, userID *int64) ([]Pri
 }
 
 func (s *Store) GetLimitedUserResourceSummary(ctx context.Context) (count int, memoryMB int64, cpus float64, err error) {
-	err = s.db.QueryRowContext(ctx,
+	err = s.reader().QueryRowContext(ctx,
 		`SELECT COUNT(*), COALESCE(SUM(max_memory_mb), 0), COALESCE(SUM(max_cpus), 0)
 		 FROM users WHERE role != 'admin' AND status = 'active'`).
 		Scan(&count, &memoryMB, &cpus)
@@ -181,12 +181,12 @@ func (s *Store) GetLimitedUserResourceSummary(ctx context.Context) (count int, m
 
 func (s *Store) CountAppsOwnedByUser(ctx context.Context, userID int64) (int, error) {
 	var n int
-	err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM apps WHERE owner_id = ?`, userID).Scan(&n)
+	err := s.reader().QueryRowContext(ctx, `SELECT COUNT(*) FROM apps WHERE owner_id = ?`, userID).Scan(&n)
 	return n, err
 }
 
 func (s *Store) GetGlobalAllocatedResources(ctx context.Context) (totalMemoryMB int64, totalCPUs float64, err error) {
-	err = s.db.QueryRowContext(ctx,
+	err = s.reader().QueryRowContext(ctx,
 		`SELECT COALESCE(SUM(max_memory_mb), 0), COALESCE(SUM(max_cpus), 0) FROM users WHERE status = 'active'`).Scan(&totalMemoryMB, &totalCPUs)
 	return
 }

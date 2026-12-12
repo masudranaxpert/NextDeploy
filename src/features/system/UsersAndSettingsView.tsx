@@ -171,6 +171,8 @@ export const UsersAndSettingsView: React.FC<UsersAndSettingsViewProps> = ({
   const [passwordModalUser, setPasswordModalUser] = useState<PanelUser | null>(null);
   const [changePasswordValue, setChangePasswordValue] = useState('');
   const [changePasswordConfirm, setChangePasswordConfirm] = useState('');
+  const [deleteConfirmUser, setDeleteConfirmUser] = useState<PanelUser | null>(null);
+  const [deletingUser, setDeletingUser] = useState(false);
 
   // Audit Trail Pagination & Filter State (matches GET /settings/audit-logs)
   const [auditSearch, setAuditSearch] = useState('');
@@ -483,18 +485,27 @@ export const UsersAndSettingsView: React.FC<UsersAndSettingsViewProps> = ({
       return;
     }
 
+    let createdId = `${Date.now()}`;
     try {
-      await backendApi.createUser({
+      const res = await backendApi.createUser({
         username: cleanUsername,
         password: newPassword,
         role: newRole,
       });
-    } catch {
-      // fallback in preview
+      if (!res.ok) {
+        toast.error(res.error || 'Failed to create user');
+        return;
+      }
+      if (res.data?.id != null) {
+        createdId = String(res.data.id);
+      }
+    } catch (err: any) {
+      toast.error(err?.message || 'Failed to create user');
+      return;
     }
 
     const newUser: PanelUser = {
-      id: `${users.length + 1}`,
+      id: createdId,
       username: cleanUsername,
       email: `${cleanUsername}@nextdeploy.sh`,
       role: newRole,
@@ -534,13 +545,18 @@ export const UsersAndSettingsView: React.FC<UsersAndSettingsViewProps> = ({
     }
 
     try {
-      await backendApi.changeUserPassword(
+      const res = await backendApi.changeUserPassword(
         passwordModalUser.id,
         changePasswordValue,
         changePasswordConfirm
       );
-    } catch {
-      // fallback in preview
+      if (!res.ok) {
+        toast.error(res.error || 'Failed to update password');
+        return;
+      }
+    } catch (err: any) {
+      toast.error(err?.message || 'Failed to update password');
+      return;
     }
 
     toast.success(`Updated password for ${passwordModalUser.username}`);
@@ -552,9 +568,14 @@ export const UsersAndSettingsView: React.FC<UsersAndSettingsViewProps> = ({
   const handleToggleUserStatus = async (user: PanelUser) => {
     const nextStatus = user.status === 'suspended' ? 'active' : 'suspended';
     try {
-      await backendApi.changeUserStatus(user.id, nextStatus);
-    } catch {
-      // fallback in preview
+      const res = await backendApi.changeUserStatus(user.id, nextStatus);
+      if (!res.ok) {
+        toast.error(res.error || 'Failed to update account status');
+        return;
+      }
+    } catch (err: any) {
+      toast.error(err?.message || 'Failed to update account status');
+      return;
     }
 
     setUsers((prev) =>
@@ -573,15 +594,39 @@ export const UsersAndSettingsView: React.FC<UsersAndSettingsViewProps> = ({
   const handleToggleUserRole = async (user: PanelUser) => {
     const nextRole = user.role === 'admin' ? 'user' : 'admin';
     try {
-      await backendApi.changeUserRole(user.id, nextRole);
-    } catch {
-      // fallback in preview
+      const res = await backendApi.changeUserRole(user.id, nextRole);
+      if (!res.ok) {
+        toast.error(res.error || 'Failed to change user role');
+        return;
+      }
+    } catch (err: any) {
+      toast.error(err?.message || 'Failed to change user role');
+      return;
     }
 
     setUsers((prev) =>
       prev.map((item) => (item.id === user.id ? { ...item, role: nextRole } : item))
     );
     toast.success(`Changed ${user.username} role to ${nextRole.toUpperCase()}`);
+  };
+
+  const handleConfirmDeleteUser = async () => {
+    if (!deleteConfirmUser) return;
+    setDeletingUser(true);
+    try {
+      const res = await backendApi.deleteUser(deleteConfirmUser.id);
+      if (!res.ok) {
+        toast.error(res.error || 'Failed to delete user');
+        return;
+      }
+      setUsers((prev) => prev.filter((item) => item.id !== deleteConfirmUser.id));
+      toast.success(`Deleted user ${deleteConfirmUser.username}`);
+      setDeleteConfirmUser(null);
+    } catch (err: any) {
+      toast.error(err?.message || 'Failed to delete user');
+    } finally {
+      setDeletingUser(false);
+    }
   };
 
   // Filtered + Paginated Audit Logs
@@ -617,9 +662,14 @@ export const UsersAndSettingsView: React.FC<UsersAndSettingsViewProps> = ({
   const handleRefreshAuditLogs = async () => {
     setAuditLoading(true);
     try {
-      const res = await backendApi.auditLogsList(safeAuditPage, auditPerPage);
+      // Load a full page window from the server so client-side filtering & pagination do not double-slice.
+      const res = await backendApi.auditLogsList(1, 200);
+      if (!res.ok) {
+        toast.error(res.error || 'Could not refresh the audit trail');
+        return;
+      }
       const rawLogs = res.data?.logs;
-      if (Array.isArray(rawLogs) && rawLogs.length > 0) {
+      if (Array.isArray(rawLogs)) {
         const mapped: AuditLogEntry[] = rawLogs.map((raw, idx: number) => ({
           id: String(raw.id ?? `aud-${idx}`),
           action: String(raw.action ?? 'system.event'),
@@ -634,6 +684,7 @@ export const UsersAndSettingsView: React.FC<UsersAndSettingsViewProps> = ({
           timestamp: String(raw.created_at ?? new Date().toISOString()),
         }));
         setAuditLogs(mapped);
+        setAuditPage(1);
       }
       toast.success('Audit trail synced');
     } catch {
@@ -642,6 +693,240 @@ export const UsersAndSettingsView: React.FC<UsersAndSettingsViewProps> = ({
       setAuditLoading(false);
     }
   };
+
+  // Shared across both 'users' (Actions menu) and 'settings' (Overcommit Breakdown -> Edit Quota).
+  const limitsDialog = (
+    <ShadcnDialog
+      open={Boolean(limitsModalUser)}
+      onClose={() => setLimitsModalUser(null)}
+      title={
+        limitsModalUser
+          ? `Resource Quotas — ${limitsModalUser.username}`
+          : 'Resource Quotas'
+      }
+      icon={<Sliders className="h-4 w-4 text-orange-400" />}
+    >
+      {limitsModalUser && (
+        <form noValidate onSubmit={handleSaveLimits} className="space-y-5">
+          {limitsModalUser.role === 'admin' && (
+            <div className="rounded-lg border border-orange-500/30 bg-orange-500/10 px-3 py-2 text-xs text-orange-200">
+              Administrators are never limited. These values apply if this account is demoted to a standard user.
+            </div>
+          )}
+
+          <div className="grid grid-cols-1 gap-x-3 gap-y-4 sm:grid-cols-2">
+            <LimitField
+              label="Projects"
+              unit="apps"
+              value={limitMaxApps}
+              onChange={setLimitMaxApps}
+              hint={Number(limitMaxApps) > 0 ? `${limitMaxApps} projects at most` : 'Unlimited'}
+            />
+            <LimitField
+              label="Databases"
+              unit="DBs"
+              step="1"
+              value={limitMaxDatabases}
+              onChange={setLimitMaxDatabases}
+              hint={Number(limitMaxDatabases) > 0 ? `${limitMaxDatabases} databases at most` : 'Unlimited'}
+            />
+            <LimitField
+              label="CPU"
+              unit="cores"
+              step="0.5"
+              value={limitMaxCpus}
+              onChange={setLimitMaxCpus}
+              max={host?.cpus}
+              hint={`${Number(limitMaxCpus) > 0 ? `${Number(limitMaxCpus)} cores at most` : 'Unlimited'}${host?.cpus ? ` · server has ${host.cpus}` : ''}`}
+            />
+            <LimitField
+              label="Memory"
+              unit="MB"
+              step="256"
+              value={limitMaxMemoryMb}
+              onChange={setLimitMaxMemoryMb}
+              max={host?.memoryMB}
+              hint={`${Number(limitMaxMemoryMb) > 0 ? `≈ ${(Number(limitMaxMemoryMb) / 1024).toFixed(1)} GB RAM` : 'Unlimited'}${host?.memoryMB ? ` · server has ${(host.memoryMB / 1024).toFixed(1)} GB` : ''}`}
+            />
+            <LimitField
+              label="Storage"
+              unit="MB"
+              step="1024"
+              value={limitMaxStorageMb}
+              onChange={setLimitMaxStorageMb}
+              max={host?.diskMB}
+              hint={`${Number(limitMaxStorageMb) > 0 ? `≈ ${(Number(limitMaxStorageMb) / 1024).toFixed(1)} GB disk` : 'Unlimited'}${host?.diskMB ? ` · server has ${(host.diskMB / 1024).toFixed(0)} GB` : ''}`}
+            />
+            <LimitField
+              label="Network Speed Limit"
+              unit="Mbps"
+              step="5"
+              value={limitBandwidthMbps}
+              onChange={setLimitBandwidthMbps}
+              hint={Number(limitBandwidthMbps) > 0 ? `${limitBandwidthMbps} Mbps traffic cap (tc/QoS)` : 'Unlimited (0 = no cap)'}
+            />
+          </div>
+
+          {host && host.memoryMB > 0 && (() => {
+            const currentInputMB = Number(limitMaxMemoryMb) || 0;
+            const newTotalAllocatedMB = otherUsersAllocatedMB + currentInputMB;
+            const hostRAM = host.memoryMB;
+            const isOvercommitted = newTotalAllocatedMB > hostRAM;
+            const overcommitRatio = Math.round((newTotalAllocatedMB / hostRAM) * 100);
+
+            return (
+              <div
+                className={`rounded-xl border p-3.5 transition-all ${
+                  isOvercommitted
+                    ? 'border-amber-500/40 bg-amber-500/[0.08] text-amber-200'
+                    : 'border-white/[0.08] bg-white/[0.02] text-zinc-300'
+                }`}
+              >
+                <div className="flex items-start gap-2.5">
+                  {isOvercommitted ? (
+                    <AlertTriangle className="h-4 w-4 text-amber-400 shrink-0 mt-0.5" />
+                  ) : (
+                    <Info className="h-4 w-4 text-zinc-400 shrink-0 mt-0.5" />
+                  )}
+                  <div className="flex-1 min-w-0">
+                    <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-1 sm:gap-2">
+                      <span className="text-xs font-semibold text-zinc-200">
+                        {isOvercommitted ? 'RAM Overcommit Warning' : 'RAM Allocation'}
+                      </span>
+                      <span className={`font-mono text-xs font-semibold ${isOvercommitted ? 'text-amber-300' : 'text-zinc-300'}`}>
+                        {newTotalAllocatedMB} MB / {hostRAM} MB <span className="text-orange-400 font-bold">({overcommitRatio}%)</span>
+                      </span>
+                    </div>
+                    <div className="mt-2 h-1.5 w-full overflow-hidden rounded-full bg-white/[0.08] flex">
+                      <div
+                        style={{ width: `${Math.min(100, (otherUsersAllocatedMB / hostRAM) * 100)}%` }}
+                        className="h-full bg-zinc-500/80 transition-all"
+                      />
+                      <div
+                        style={{
+                          width: `${Math.min(
+                            Math.max(0, 100 - (otherUsersAllocatedMB / hostRAM) * 100),
+                            (currentInputMB / hostRAM) * 100
+                          )}%`,
+                        }}
+                        className={`h-full ${isOvercommitted ? 'bg-amber-400' : 'bg-orange-500'} transition-all`}
+                      />
+                    </div>
+                  </div>
+                </div>
+              </div>
+            );
+          })()}
+
+          {host && host.diskMB > 0 && (() => {
+            const currentInputStorageMB = Number(limitMaxStorageMb) || 0;
+            const newTotalAllocatedStorageMB = otherUsersAllocatedStorageMB + currentInputStorageMB;
+            const hostDiskMB = host.diskMB;
+            const isOvercommitted = newTotalAllocatedStorageMB > hostDiskMB;
+            const overcommitRatio = Math.round((newTotalAllocatedStorageMB / hostDiskMB) * 100);
+
+            return (
+              <div
+                className={`rounded-xl border p-3.5 transition-all ${
+                  !storageOversellingEnabled && isOvercommitted
+                    ? 'border-rose-500/40 bg-rose-500/[0.08] text-rose-200'
+                    : isOvercommitted
+                      ? 'border-amber-500/40 bg-amber-500/[0.08] text-amber-200'
+                      : 'border-white/[0.08] bg-white/[0.02] text-zinc-300'
+                }`}
+              >
+                <div className="flex items-start gap-2.5">
+                  {!storageOversellingEnabled && isOvercommitted ? (
+                    <Ban className="h-4 w-4 text-rose-400 shrink-0 mt-0.5" />
+                  ) : isOvercommitted ? (
+                    <AlertTriangle className="h-4 w-4 text-amber-400 shrink-0 mt-0.5" />
+                  ) : (
+                    <HardDrive className="h-4 w-4 text-zinc-400 shrink-0 mt-0.5" />
+                  )}
+                  <div className="flex-1 min-w-0">
+                    <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-1 sm:gap-2">
+                      <span className="text-xs font-semibold text-zinc-200">
+                        {!storageOversellingEnabled
+                          ? 'Strict Storage Allocation'
+                          : isOvercommitted
+                            ? 'Storage Overselling Active'
+                            : 'Storage Allocation'}
+                      </span>
+                      <span
+                        className={`font-mono text-xs font-semibold ${
+                          !storageOversellingEnabled && isOvercommitted
+                            ? 'text-rose-400'
+                            : isOvercommitted
+                              ? 'text-amber-300'
+                              : 'text-zinc-300'
+                        }`}
+                      >
+                        {(newTotalAllocatedStorageMB / 1024).toFixed(1)} GB / {(hostDiskMB / 1024).toFixed(1)} GB <span className="text-emerald-400 font-bold">({overcommitRatio}%)</span>
+                      </span>
+                    </div>
+                  </div>
+                </div>
+              </div>
+            );
+          })()}
+
+          <p className="text-[11px] text-zinc-500">
+            Set value to 0 for unlimited resources. Limits cannot exceed physical server capacity.
+          </p>
+
+          <div className="flex items-center justify-between gap-3 rounded-lg border border-white/[0.07] bg-[#09090b] px-3.5 py-3">
+            <div className="min-w-0 pr-2">
+              <div className="text-xs font-medium text-zinc-200">Static &amp; Media Server</div>
+              <div className="mt-0.5 text-[11px] text-zinc-400">
+                Serve static assets and uploads directly via reverse proxy
+              </div>
+            </div>
+            <div className="shrink-0">
+              <ShadcnSwitch
+                checked={limitAllowDomainFileServer}
+                onChange={setLimitAllowDomainFileServer}
+              />
+            </div>
+          </div>
+
+          <div className="rounded-lg border border-white/[0.07] bg-[#09090b] px-3.5 py-3 space-y-2">
+            <div className="flex items-center gap-2 text-xs font-medium text-zinc-200">
+              <Shield className="h-4 w-4 text-emerald-400 shrink-0" />
+              <span>Default Shield VPS Proxy</span>
+            </div>
+            <select
+              value={limitDefaultShieldId ?? ''}
+              onChange={(e) => setLimitDefaultShieldId(e.target.value ? Number(e.target.value) : null)}
+              className="w-full h-9 rounded-lg border border-zinc-800 bg-zinc-950 px-2.5 text-xs text-zinc-200 focus:border-emerald-500 focus:outline-none cursor-pointer"
+            >
+              <option value="">Direct Origin (Default Host IP)</option>
+              {shieldNodes.map((s) => (
+                <option key={s.id} value={s.id}>
+                  🛡️ {s.name} ({s.ip}) {s.status === 'connected' ? '• Active' : `• ${s.status}`}
+                </option>
+              ))}
+            </select>
+          </div>
+
+          <div className="flex justify-end gap-2 border-t border-white/[0.07] pt-4">
+            <button
+              type="button"
+              onClick={() => setLimitsModalUser(null)}
+              className="h-8 rounded-lg border border-white/[0.08] bg-zinc-900 px-3.5 text-xs font-medium text-zinc-300 hover:bg-zinc-800 cursor-pointer"
+            >
+              Cancel
+            </button>
+            <button
+              type="submit"
+              className="h-8 rounded-lg bg-orange-500 px-4 text-xs font-semibold text-white hover:bg-orange-600 cursor-pointer"
+            >
+              Save limits
+            </button>
+          </div>
+        </form>
+      )}
+    </ShadcnDialog>
+  );
 
   if (mode === 'users') {
     const activeCount = users.filter((u) => u.status !== 'suspended').length;
@@ -857,15 +1142,7 @@ export const UsersAndSettingsView: React.FC<UsersAndSettingsViewProps> = ({
                               icon: <Trash2 className="h-3.5 w-3.5" />,
                               variant: 'danger',
                               disabled: String(u.id) === currentUserId,
-                              onClick: async () => {
-                                try {
-                                  await backendApi.deleteUser(u.id);
-                                } catch {
-                                  // fallback in preview
-                                }
-                                setUsers((prev) => prev.filter((item) => item.id !== u.id));
-                                toast.success(`Deleted user ${u.username}`);
-                              },
+                              onClick: () => setDeleteConfirmUser(u),
                             },
                           ]}
                         />
@@ -1011,317 +1288,39 @@ export const UsersAndSettingsView: React.FC<UsersAndSettingsViewProps> = ({
           </form>
         </ShadcnDialog>
 
-        {/* Edit Resource Quotas Modal (POST /users/:id/limits) */}
+        {limitsDialog}
+
+        {/* Delete User Confirmation Modal */}
         <ShadcnDialog
-          open={Boolean(limitsModalUser)}
-          onClose={() => setLimitsModalUser(null)}
-          title={
-            limitsModalUser
-              ? `Resource Quotas — ${limitsModalUser.username}`
-              : 'Resource Quotas'
-          }
-          icon={<Sliders className="h-4 w-4 text-orange-400" />}
+          open={Boolean(deleteConfirmUser)}
+          onClose={() => !deletingUser && setDeleteConfirmUser(null)}
+          title="Delete Panel User"
+          icon={<Trash2 className="h-4 w-4 text-rose-400" />}
         >
-          {limitsModalUser && (
-            <form noValidate onSubmit={handleSaveLimits} className="space-y-5">
-              {limitsModalUser.role === 'admin' && (
-                <div className="rounded-lg border border-orange-500/30 bg-orange-500/10 px-3 py-2 text-xs text-orange-200">
-                  Administrators are never limited. These values apply if this account is demoted to a standard user.
-                </div>
-              )}
-
-              <div className="grid grid-cols-1 gap-x-3 gap-y-4 sm:grid-cols-2">
-                <LimitField
-                  label="Projects"
-                  unit="apps"
-                  value={limitMaxApps}
-                  onChange={setLimitMaxApps}
-                  hint={Number(limitMaxApps) > 0 ? `${limitMaxApps} projects at most` : 'Unlimited'}
-                />
-                <LimitField
-                  label="Databases"
-                  unit="DBs"
-                  step="1"
-                  value={limitMaxDatabases}
-                  onChange={setLimitMaxDatabases}
-                  hint={Number(limitMaxDatabases) > 0 ? `${limitMaxDatabases} databases at most` : 'Unlimited'}
-                />
-                <LimitField
-                  label="CPU"
-                  unit="cores"
-                  step="0.5"
-                  value={limitMaxCpus}
-                  onChange={setLimitMaxCpus}
-                  max={host?.cpus}
-                  hint={`${Number(limitMaxCpus) > 0 ? `${Number(limitMaxCpus)} cores at most` : 'Unlimited'}${host?.cpus ? ` · server has ${host.cpus}` : ''}`}
-                />
-                <LimitField
-                  label="Memory"
-                  unit="MB"
-                  step="256"
-                  value={limitMaxMemoryMb}
-                  onChange={setLimitMaxMemoryMb}
-                  max={host?.memoryMB}
-                  hint={`${Number(limitMaxMemoryMb) > 0 ? `≈ ${(Number(limitMaxMemoryMb) / 1024).toFixed(1)} GB RAM` : 'Unlimited'}${host?.memoryMB ? ` · server has ${(host.memoryMB / 1024).toFixed(1)} GB` : ''}`}
-                />
-                <LimitField
-                  label="Storage"
-                  unit="MB"
-                  step="1024"
-                  value={limitMaxStorageMb}
-                  onChange={setLimitMaxStorageMb}
-                  max={host?.diskMB}
-                  hint={`${Number(limitMaxStorageMb) > 0 ? `≈ ${(Number(limitMaxStorageMb) / 1024).toFixed(1)} GB disk` : 'Unlimited'}${host?.diskMB ? ` · server has ${(host.diskMB / 1024).toFixed(0)} GB` : ''}`}
-                />
-                <LimitField
-                  label="Network Speed Limit"
-                  unit="Mbps"
-                  step="5"
-                  value={limitBandwidthMbps}
-                  onChange={setLimitBandwidthMbps}
-                  hint={Number(limitBandwidthMbps) > 0 ? `${limitBandwidthMbps} Mbps traffic cap (tc/QoS)` : 'Unlimited (0 = no cap)'}
-                />
-              </div>
-
-              {/* RAM Overcommit / Capacity Indicator */}
-              {host && host.memoryMB > 0 && (() => {
-                const currentInputMB = Number(limitMaxMemoryMb) || 0;
-                const newTotalAllocatedMB = otherUsersAllocatedMB + currentInputMB;
-                const hostRAM = host.memoryMB;
-                const isOvercommitted = newTotalAllocatedMB > hostRAM;
-                const overcommitRatio = Math.round((newTotalAllocatedMB / hostRAM) * 100);
-
-                return (
-                  <div
-                    className={`rounded-xl border p-3.5 transition-all ${
-                      isOvercommitted
-                        ? 'border-amber-500/40 bg-amber-500/[0.08] text-amber-200'
-                        : 'border-white/[0.08] bg-white/[0.02] text-zinc-300'
-                    }`}
-                  >
-                    <div className="flex items-start gap-2.5">
-                      {isOvercommitted ? (
-                        <AlertTriangle className="h-4 w-4 text-amber-400 shrink-0 mt-0.5" />
-                      ) : (
-                        <Info className="h-4 w-4 text-zinc-400 shrink-0 mt-0.5" />
-                      )}
-                      <div className="flex-1 min-w-0">
-                        <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-1 sm:gap-2">
-                          <span className="text-xs font-semibold text-zinc-200">
-                            {isOvercommitted
-                              ? 'RAM Overcommit Warning'
-                              : 'RAM Allocation'}
-                          </span>
-                          <span
-                            className={`font-mono text-xs font-semibold ${
-                              isOvercommitted ? 'text-amber-300' : 'text-zinc-300'
-                            }`}
-                          >
-                            {newTotalAllocatedMB} MB / {hostRAM} MB <span className="text-orange-400 font-bold">({overcommitRatio}%)</span>
-                          </span>
-                        </div>
-
-                        {/* Visual Allocation Stack Bar */}
-                        <div className="mt-2 h-1.5 w-full overflow-hidden rounded-full bg-white/[0.08] flex">
-                          <div
-                            style={{ width: `${Math.min(100, (otherUsersAllocatedMB / hostRAM) * 100)}%` }}
-                            className="h-full bg-zinc-500/80 transition-all"
-                            title={`Other users: ${otherUsersAllocatedMB} MB`}
-                          />
-                          <div
-                            style={{
-                              width: `${Math.min(
-                                Math.max(0, 100 - (otherUsersAllocatedMB / hostRAM) * 100),
-                                (currentInputMB / hostRAM) * 100
-                              )}%`,
-                            }}
-                            className={`h-full ${isOvercommitted ? 'bg-amber-400' : 'bg-orange-500'} transition-all`}
-                            title={`This user: ${currentInputMB} MB`}
-                          />
-                        </div>
-
-                        <div className="mt-2 text-[11px] leading-relaxed text-zinc-400">
-                          {isOvercommitted ? (
-                            <p>
-                              Total assigned RAM reaches{' '}
-                              <strong className="text-amber-200 font-mono">
-                                {(newTotalAllocatedMB / 1024).toFixed(1)} GB
-                              </strong>
-                              , exceeding physical host RAM ({ (hostRAM / 1024).toFixed(1) } GB). Linux OOM killer may terminate containers if memory spikes simultaneously.
-                            </p>
-                          ) : (
-                            <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-zinc-400">
-                              <span>Remaining free RAM: <strong className="font-mono text-emerald-400">{Math.max(0, (hostRAM - newTotalAllocatedMB) / 1024).toFixed(1)} GB</strong></span>
-                              <span className="text-zinc-600 hidden sm:inline">·</span>
-                              <span>Other users: <span className="font-mono text-zinc-300">{(otherUsersAllocatedMB / 1024).toFixed(1)} GB</span></span>
-                            </div>
-                          )}
-                        </div>
-                      </div>
-                    </div>
-                  </div>
-                );
-              })()}
-
-              {/* Storage Capacity & Overselling Indicator */}
-              {host && host.diskMB > 0 && (() => {
-                const currentInputStorageMB = Number(limitMaxStorageMb) || 0;
-                const newTotalAllocatedStorageMB = otherUsersAllocatedStorageMB + currentInputStorageMB;
-                const hostDiskMB = host.diskMB;
-                const isOvercommitted = newTotalAllocatedStorageMB > hostDiskMB;
-                const overcommitRatio = Math.round((newTotalAllocatedStorageMB / hostDiskMB) * 100);
-
-                return (
-                  <div
-                    className={`rounded-xl border p-3.5 transition-all ${
-                      !storageOversellingEnabled && isOvercommitted
-                        ? 'border-rose-500/40 bg-rose-500/[0.08] text-rose-200'
-                        : isOvercommitted
-                          ? 'border-amber-500/40 bg-amber-500/[0.08] text-amber-200'
-                          : 'border-white/[0.08] bg-white/[0.02] text-zinc-300'
-                    }`}
-                  >
-                    <div className="flex items-start gap-2.5">
-                      {!storageOversellingEnabled && isOvercommitted ? (
-                        <Ban className="h-4 w-4 text-rose-400 shrink-0 mt-0.5" />
-                      ) : isOvercommitted ? (
-                        <AlertTriangle className="h-4 w-4 text-amber-400 shrink-0 mt-0.5" />
-                      ) : (
-                        <HardDrive className="h-4 w-4 text-zinc-400 shrink-0 mt-0.5" />
-                      )}
-                      <div className="flex-1 min-w-0">
-                        <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-1 sm:gap-2">
-                          <span className="text-xs font-semibold text-zinc-200">
-                            {!storageOversellingEnabled
-                              ? 'Strict Storage Allocation'
-                              : isOvercommitted
-                                ? 'Storage Overselling Active'
-                                : 'Storage Allocation'}
-                          </span>
-                          <span
-                            className={`font-mono text-xs font-semibold ${
-                              !storageOversellingEnabled && isOvercommitted
-                                ? 'text-rose-400'
-                                : isOvercommitted
-                                  ? 'text-amber-300'
-                                  : 'text-zinc-300'
-                            }`}
-                          >
-                            {(newTotalAllocatedStorageMB / 1024).toFixed(1)} GB / {(hostDiskMB / 1024).toFixed(1)} GB <span className="text-emerald-400 font-bold">({overcommitRatio}%)</span>
-                          </span>
-                        </div>
-
-                        {/* Visual Allocation Stack Bar */}
-                        <div className="mt-2 h-1.5 w-full overflow-hidden rounded-full bg-white/[0.08] flex">
-                          <div
-                            style={{ width: `${Math.min(100, (otherUsersAllocatedStorageMB / hostDiskMB) * 100)}%` }}
-                            className="h-full bg-zinc-500/80 transition-all"
-                            title={`Other users: ${(otherUsersAllocatedStorageMB / 1024).toFixed(1)} GB`}
-                          />
-                          <div
-                            style={{
-                              width: `${Math.min(
-                                Math.max(0, 100 - (otherUsersAllocatedStorageMB / hostDiskMB) * 100),
-                                (currentInputStorageMB / hostDiskMB) * 100
-                              )}%`,
-                            }}
-                            className={`h-full ${
-                              !storageOversellingEnabled && isOvercommitted
-                                ? 'bg-rose-500'
-                                : isOvercommitted
-                                  ? 'bg-amber-400'
-                                  : 'bg-emerald-500'
-                            } transition-all`}
-                            title={`This user: ${(currentInputStorageMB / 1024).toFixed(1)} GB`}
-                          />
-                        </div>
-
-                        <div className="mt-2 text-[11px] leading-relaxed text-zinc-400">
-                          {!storageOversellingEnabled ? (
-                            isOvercommitted ? (
-                              <p className="text-rose-300">
-                                <strong>Strict Limit Reached:</strong> Cannot exceed host disk ({(hostDiskMB / 1024).toFixed(1)} GB). Only {Math.max(0, (hostDiskMB - otherUsersAllocatedStorageMB) / 1024).toFixed(1)} GB available.
-                              </p>
-                            ) : (
-                              <p>
-                                Remaining assignable space: <strong className="text-emerald-400 font-mono">{Math.max(0, (hostDiskMB - newTotalAllocatedStorageMB) / 1024).toFixed(1)} GB</strong>
-                              </p>
-                            )
-                          ) : isOvercommitted ? (
-                            <p>
-                              Quotas exceed disk by <strong className="text-amber-200 font-mono">{((newTotalAllocatedStorageMB - hostDiskMB) / 1024).toFixed(1)} GB</strong>. The 1.5 GB safety buffer protects host stability.
-                            </p>
-                          ) : (
-                            <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-zinc-400">
-                              <span>Unallocated capacity: <strong className="text-emerald-400 font-mono">{Math.max(0, (hostDiskMB - newTotalAllocatedStorageMB) / 1024).toFixed(1)} GB</strong></span>
-                              <span className="text-zinc-600 hidden sm:inline">·</span>
-                              <span>Other users: <span className="font-mono text-zinc-300">{(otherUsersAllocatedStorageMB / 1024).toFixed(1)} GB</span></span>
-                            </div>
-                          )}
-                        </div>
-                      </div>
-                    </div>
-                  </div>
-                );
-              })()}
-
-              <p className="text-[11px] text-zinc-500">
-                Set value to 0 for unlimited resources. Limits cannot exceed physical server capacity.
+          {deleteConfirmUser && (
+            <div className="space-y-4">
+              <p className="text-xs leading-relaxed text-zinc-300">
+                Delete account <strong className="font-mono text-zinc-100">{deleteConfirmUser.username}</strong>? This revokes all sessions and removes user permissions.
               </p>
-
-              <div className="flex items-center justify-between gap-3 rounded-lg border border-white/[0.07] bg-[#09090b] px-3.5 py-3">
-                <div className="min-w-0 pr-2">
-                  <div className="text-xs font-medium text-zinc-200">Static &amp; Media Server</div>
-                  <div className="mt-0.5 text-[11px] text-zinc-400">
-                    Serve static assets and uploads directly via reverse proxy
-                  </div>
-                </div>
-                <div className="shrink-0">
-                  <ShadcnSwitch
-                    checked={limitAllowDomainFileServer}
-                    onChange={setLimitAllowDomainFileServer}
-                  />
-                </div>
-              </div>
-
-              <div className="rounded-lg border border-white/[0.07] bg-[#09090b] px-3.5 py-3 space-y-2">
-                <div className="flex items-center gap-2 text-xs font-medium text-zinc-200">
-                  <Shield className="h-4 w-4 text-emerald-400 shrink-0" />
-                  <span>Default Shield VPS Proxy</span>
-                </div>
-                <p className="text-[11px] text-zinc-500">
-                  Route this user's domains through an offshore shield node for origin IP masking
-                </p>
-                <select
-                  value={limitDefaultShieldId ?? ''}
-                  onChange={(e) => setLimitDefaultShieldId(e.target.value ? Number(e.target.value) : null)}
-                  className="w-full h-9 rounded-lg border border-zinc-800 bg-zinc-950 px-2.5 text-xs text-zinc-200 focus:border-emerald-500 focus:outline-none cursor-pointer"
-                >
-                  <option value="">Direct Origin (Default Host IP)</option>
-                  {shieldNodes.map((s) => (
-                    <option key={s.id} value={s.id}>
-                      🛡️ {s.name} ({s.ip}) {s.status === 'connected' ? '• Active' : `• ${s.status}`}
-                    </option>
-                  ))}
-                </select>
-              </div>
-
-              <div className="flex justify-end gap-2 border-t border-white/[0.07] pt-4">
+              <div className="flex justify-end gap-2 border-t border-white/[0.07] pt-3">
                 <button
                   type="button"
-                  onClick={() => setLimitsModalUser(null)}
-                  className="h-8 rounded-lg border border-white/[0.08] bg-zinc-900 px-3.5 text-xs font-medium text-zinc-300 hover:bg-zinc-800 cursor-pointer"
+                  disabled={deletingUser}
+                  onClick={() => setDeleteConfirmUser(null)}
+                  className="rounded-lg border border-white/[0.08] bg-zinc-900 px-3.5 py-1.5 text-xs text-zinc-300 cursor-pointer"
                 >
                   Cancel
                 </button>
                 <button
-                  type="submit"
-                  className="h-8 rounded-lg bg-orange-500 px-4 text-xs font-semibold text-white hover:bg-orange-600 cursor-pointer"
+                  type="button"
+                  disabled={deletingUser}
+                  onClick={() => void handleConfirmDeleteUser()}
+                  className="rounded-lg bg-rose-600 px-4 py-1.5 text-xs font-semibold text-white hover:bg-rose-500 disabled:opacity-50 cursor-pointer"
                 >
-                  Save limits
+                  {deletingUser ? 'Deleting...' : 'Delete User'}
                 </button>
               </div>
-            </form>
+            </div>
           )}
         </ShadcnDialog>
 
@@ -1742,12 +1741,17 @@ export const UsersAndSettingsView: React.FC<UsersAndSettingsViewProps> = ({
                   const res = await backendApi.runDockerCleanup();
                   if (res.data?.log) setCleanupLastLog(res.data.log);
                   setCleanupLastStatus(res.ok ? 'ok' : 'error');
-                } catch {
-                  // fallback in preview
+                  if (res.ok) {
+                    toast.success('Executed Docker container, image & network prune');
+                  } else {
+                    toast.error(res.error || 'Docker cleanup failed');
+                  }
+                } catch (err: any) {
+                  setCleanupLastStatus('error');
+                  toast.error(err?.message || 'Docker cleanup failed');
                 } finally {
                   setCleanupLastRunAt(new Date().toISOString().replace('T', ' ').slice(0, 19) + ' UTC');
                   setCleanupRunning(false);
-                  toast.success('Executed Docker container, image & network prune');
                 }
               }}
               className="h-9 px-3 rounded-lg border border-white/[0.08] bg-zinc-900 text-xs font-medium text-orange-400 hover:bg-zinc-800 disabled:opacity-50 cursor-pointer flex items-center justify-center gap-1.5 transition-colors sm:w-auto"
@@ -1826,10 +1830,14 @@ export const UsersAndSettingsView: React.FC<UsersAndSettingsViewProps> = ({
             <button
               type="button"
               onClick={async () => {
-                const info = await backendApi.getTmpCleanupInfo();
-                if (typeof info.count === 'number') setTmpCount(info.count);
-                if (info.total_size) setTmpTotalSize(info.total_size);
-                toast.success('Scanned /tmp for orphaned NextDeploy archives');
+                try {
+                  const info = await backendApi.getTmpCleanupInfo();
+                  if (typeof info.count === 'number') setTmpCount(info.count);
+                  if (info.total_size) setTmpTotalSize(info.total_size);
+                  toast.success('Scanned /tmp for orphaned NextDeploy archives');
+                } catch {
+                  toast.error('Failed to scan /tmp');
+                }
               }}
               className="h-8 px-2.5 sm:px-3 rounded-lg border border-white/[0.08] bg-zinc-900 text-xs font-medium text-zinc-300 hover:bg-zinc-800 cursor-pointer shrink-0 transition-colors"
             >
@@ -1848,7 +1856,11 @@ export const UsersAndSettingsView: React.FC<UsersAndSettingsViewProps> = ({
               <button
                 type="button"
                 onClick={async () => {
-                  await backendApi.runTmpCleanup();
+                  const res = await backendApi.runTmpCleanup();
+                  if (!res.ok) {
+                    toast.error(res.error || 'Failed to clean temporary archives');
+                    return;
+                  }
                   setTmpCount(0);
                   setTmpTotalSize('0 B');
                   toast.success('Cleaned orphaned temporary archives from /tmp');
@@ -2024,6 +2036,8 @@ export const UsersAndSettingsView: React.FC<UsersAndSettingsViewProps> = ({
           </div>
         </div>
       </ShadcnDialog>
+
+      {limitsDialog}
     </div>
   );
 };

@@ -65,13 +65,58 @@ func resolveFileApp(args []string) (string, []string, error) {
 	return "", remaining, fmt.Errorf("app_id required (pass --app <id>, specify as argument, or run 'nd link <id>')")
 }
 
-func hasHelpFlag(args []string) bool {
+// HasHelpOption reports whether args request help before an optional "--" passthrough separator.
+func HasHelpOption(args []string) bool {
 	for _, a := range args {
+		if a == "--" {
+			return false
+		}
 		if a == "-h" || a == "--help" || a == "help" {
 			return true
 		}
 	}
 	return false
+}
+
+// IsOfflineHelp reports whether a CLI invocation should print help locally without config or server calls.
+func IsOfflineHelp(command string, args []string) bool {
+	switch command {
+	case "exec", "run", "server-exec", "shell", "server-shell":
+		for i := 0; i < len(args); i++ {
+			a := args[i]
+			if a == "--" {
+				return false
+			}
+			if a == "-h" || a == "--help" {
+				return true
+			}
+			switch a {
+			case "-a", "--app", "-s", "--service", "-c", "--container", "-w", "--workdir", "-t", "--timeout":
+				i++
+			default:
+				if !strings.HasPrefix(a, "-") {
+					return false
+				}
+			}
+		}
+		return false
+	case "git":
+		for i, a := range args {
+			if a == "--" {
+				return false
+			}
+			if a == "-h" || a == "--help" || (i == 0 && a == "help") {
+				return true
+			}
+		}
+		return false
+	default:
+		return HasHelpOption(args)
+	}
+}
+
+func hasHelpFlag(args []string) bool {
+	return HasHelpOption(args)
 }
 
 func printFilesUsage() {

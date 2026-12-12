@@ -492,9 +492,13 @@ func (e *AngieEngine) RenderPanel(in RenderPanelInput) (string, error) {
 		b.WriteByte('\n')
 	}
 
-	now := time.Now().UTC()
-	if e.nowFn != nil {
-		now = e.nowFn()
+	now := in.Now
+	if now.IsZero() {
+		if e.nowFn != nil {
+			now = e.nowFn()
+		} else {
+			now = time.Now().UTC()
+		}
 	}
 	accountKeyPath := filepath.ToSlash(filepath.Join(certsDir, "nd_account.key"))
 	pemPath := filepath.ToSlash(filepath.Join(originsLink, in.PanelID+".pem"))

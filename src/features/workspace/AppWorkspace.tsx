@@ -84,28 +84,32 @@ export const AppWorkspace: React.FC<AppWorkspaceProps> = ({
   onRefresh,
   quota = null,
 }) => {
+  const validTabs: AppWorkspaceTab[] = useMemo(
+    () => [
+      'overview',
+      'containers',
+      'deployments',
+      'terminal',
+      'logs',
+      'env',
+      'domains',
+      'files',
+      'volumes',
+      'backups',
+      'git',
+      'php-settings',
+      'php-databases',
+      'php-cron',
+      'php-logs',
+      'php-security',
+      'collaborators',
+    ],
+    []
+  );
+
   const [activeTab, setActiveTab] = useState<AppWorkspaceTab>(() => {
     if (typeof window !== 'undefined') {
       const tabParam = new URLSearchParams(window.location.search).get('tab');
-      const validTabs: AppWorkspaceTab[] = [
-        'overview',
-        'containers',
-        'deployments',
-        'terminal',
-        'logs',
-        'env',
-        'domains',
-        'files',
-        'volumes',
-        'backups',
-        'git',
-        'php-settings',
-        'php-databases',
-        'php-cron',
-        'php-logs',
-        'php-security',
-        'collaborators',
-      ];
       if (tabParam && validTabs.includes(tabParam as AppWorkspaceTab)) {
         return tabParam as AppWorkspaceTab;
       }
@@ -116,7 +120,11 @@ export const AppWorkspace: React.FC<AppWorkspaceProps> = ({
   useEffect(() => {
     const handleUrlTab = () => {
       const tabParam = new URLSearchParams(window.location.search).get('tab');
-      const nextTab = (tabParam || (app.php ? 'php-settings' : 'overview')) as AppWorkspaceTab;
+      const fallbackTab: AppWorkspaceTab = app.php ? 'php-settings' : 'overview';
+      const nextTab =
+        tabParam && validTabs.includes(tabParam as AppWorkspaceTab)
+          ? (tabParam as AppWorkspaceTab)
+          : fallbackTab;
       setActiveTab((prev) => (prev === nextTab ? prev : nextTab));
     };
     handleUrlTab();

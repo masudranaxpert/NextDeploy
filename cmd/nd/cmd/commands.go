@@ -23,7 +23,7 @@ import (
 )
 
 // Version can be overwritten at build time or by main.
-var Version = "2.9.11"
+var Version = "2.9.12"
 
 // resolveHostIP returns the IPv4 address of the server host.
 func resolveHostIP(serverURL string) string {
@@ -111,6 +111,11 @@ func posixJoin(args []string) string {
 // RunLogin handles: nd login <server_url> [token] [--name <alias>]
 // Prompts for API token (or accepts as argument/flag), validates, saves to ~/.nd/config.json
 func RunLogin(args []string) error {
+	if HasHelpOption(args) {
+		fmt.Println("Usage: nd login [server_url] [-n|--name <account>] [-t|--token <api_token>]")
+		fmt.Println("\nAuthenticate the nd CLI with a NextDeploy panel and save credentials.")
+		return nil
+	}
 	var (
 		serverURL   string
 		token       string
@@ -244,6 +249,11 @@ func RunLogin(args []string) error {
 // nd logout <account_name>  (logs out specific account)
 // nd logout --all           (clears all accounts)
 func RunLogout(args []string) error {
+	if HasHelpOption(args) {
+		fmt.Println("Usage: nd logout [account_name] [-a|--all]")
+		fmt.Println("\nRevoke and remove saved credentials for the active or specified account.")
+		return nil
+	}
 	allFlag := false
 	var targetAccount string
 	for _, a := range args {
@@ -303,6 +313,11 @@ func RunLogout(args []string) error {
 
 // RunAccount manages multiple NextDeploy accounts (list, switch, rename, delete, current).
 func RunAccount(args []string) error {
+	if HasHelpOption(args) {
+		fmt.Println("Usage: nd account [list|use|rm] [name] [--json]")
+		fmt.Println("\nManage saved multi-server or multi-account CLI profiles.")
+		return nil
+	}
 	jsonOut, args := extractJSONFlag(args)
 	subcmd := "list"
 	if len(args) > 0 {
@@ -500,6 +515,11 @@ func RunAccount(args []string) error {
 
 // RunApps prints all accessible apps, or dispatches subcommands.
 func RunApps(cl *client.Client, args []string) error {
+	if HasHelpOption(args) {
+		fmt.Println("Usage: nd apps [create|delete|info] [--json]")
+		fmt.Println("\nList applications accessible to your account or manage an app.")
+		return nil
+	}
 	jsonOut, args := extractJSONFlag(args)
 	if len(args) > 0 {
 		switch args[0] {
@@ -563,6 +583,11 @@ func RunApps(cl *client.Client, args []string) error {
 
 // RunCreate provisions a new application on NextDeploy.
 func RunCreate(cl *client.Client, args []string) error {
+	if HasHelpOption(args) {
+		fmt.Println("Usage: nd create <app_name> [--no-link]")
+		fmt.Println("\nCreate a new application on the panel and optionally link the current directory.")
+		return nil
+	}
 	if len(args) < 1 {
 		return fmt.Errorf("usage: nd create <app_name> [--no-link]")
 	}
@@ -626,6 +651,11 @@ func RunCreate(cl *client.Client, args []string) error {
 
 // RunDelete deletes an application after confirmation.
 func RunDelete(cl *client.Client, args []string) error {
+	if HasHelpOption(args) {
+		fmt.Println("Usage: nd delete [app_id] [-f|--force|-y]")
+		fmt.Println("\nStop containers and delete an application from the panel.")
+		return nil
+	}
 	appID, rest, err := resolveAppID(args)
 	if err != nil {
 		return err
@@ -708,6 +738,11 @@ func resolveAppID(args []string) (string, []string, error) {
 
 // RunLink links the current directory to an app ID (.nd/project.json).
 func RunLink(cl *client.Client, args []string) error {
+	if HasHelpOption(args) {
+		fmt.Println("Usage: nd link <app_id>")
+		fmt.Println("\nLink the current local directory (.nd/project.json) to a panel application.")
+		return nil
+	}
 	if len(args) < 1 {
 		fmt.Println("Usage: nd link <app_id>\nAvailable applications:")
 		return RunApps(cl, nil)
@@ -721,7 +756,12 @@ func RunLink(cl *client.Client, args []string) error {
 }
 
 // RunUnlink removes the project link in the current directory.
-func RunUnlink(_ *client.Client, _ []string) error {
+func RunUnlink(_ *client.Client, args []string) error {
+	if HasHelpOption(args) {
+		fmt.Println("Usage: nd unlink")
+		fmt.Println("\nRemove the local .nd/project.json application link.")
+		return nil
+	}
 	if err := config.ClearProject("."); err != nil {
 		return fmt.Errorf("failed to unlink: %w", err)
 	}
@@ -731,6 +771,11 @@ func RunUnlink(_ *client.Client, _ []string) error {
 
 // RunWhoami prints currently configured server, device info, and token validity.
 func RunWhoami(cl *client.Client, cfg config.Config, args []string) error {
+	if HasHelpOption(args) {
+		fmt.Println("Usage: nd whoami [--json]")
+		fmt.Println("\nShow active server URL, logged-in user/role, device session, and linked app.")
+		return nil
+	}
 	jsonOut, _ := extractJSONFlag(args)
 	hostname, _ := os.Hostname()
 	maskedToken := cfg.Token
@@ -870,6 +915,12 @@ func RunWhoami(cl *client.Client, cfg config.Config, args []string) error {
 
 // RunStatus prints detailed info for an app in clean Heroku/Railway style.
 func RunStatus(cl *client.Client, args []string) error {
+	if HasHelpOption(args) {
+		fmt.Println("Usage: nd status [app_id] [--json]")
+		fmt.Println("       nd info [app_id] [--json]")
+		fmt.Println("\nShow application details, runtime health, domains, and latest deployment.")
+		return nil
+	}
 	jsonOut, args := extractJSONFlag(args)
 	appID, _, err := resolveAppID(args)
 	if err != nil {
@@ -1023,6 +1074,11 @@ func RunStatus(cl *client.Client, args []string) error {
 
 // RunPS lists containers, their state, status, and images for an app (or all apps).
 func RunPS(cl *client.Client, args []string) error {
+	if HasHelpOption(args) {
+		fmt.Println("Usage: nd ps [app_id] [--json]")
+		fmt.Println("\nList running containers and health status for an app or all apps.")
+		return nil
+	}
 	jsonOut, args := extractJSONFlag(args)
 	appID, _, err := resolveAppID(args)
 	if err != nil {
@@ -1218,6 +1274,11 @@ func runAllPS(cl *client.Client, jsonOut bool) error {
 
 // RunContainers lists all Docker containers on the host VPS, or for a specific app if provided.
 func RunContainers(cl *client.Client, args []string) error {
+	if HasHelpOption(args) {
+		fmt.Println("Usage: nd containers [app_id] [-a|--all] [--json]")
+		fmt.Println("\nList Docker containers owned by your apps or all containers on the host.")
+		return nil
+	}
 	jsonOut, args := extractJSONFlag(args)
 
 	// If appID is provided or directory is linked and explicit app requested, delegate to RunPS
@@ -1264,6 +1325,11 @@ func RunContainers(cl *client.Client, args []string) error {
 
 // RunImages lists Docker images on the host VPS, or falls back to app image breakdown.
 func RunImages(cl *client.Client, args []string) error {
+	if HasHelpOption(args) {
+		fmt.Println("Usage: nd images [--json]")
+		fmt.Println("\nList container images on the host or used by your applications.")
+		return nil
+	}
 	jsonOut, _ := extractJSONFlag(args)
 	if detectRole(cl) != "admin" {
 		return runAppImages(cl, jsonOut)
@@ -1401,6 +1467,11 @@ func executeHostCommand(cl *client.Client, cmdStr string) error {
 
 // RunOpen opens the application's live domain or panel URL in the browser.
 func RunOpen(cl *client.Client, args []string) error {
+	if HasHelpOption(args) {
+		fmt.Println("Usage: nd open [app_id]")
+		fmt.Println("\nOpen the primary URL of the application in your default browser.")
+		return nil
+	}
 	appID, _, err := resolveAppID(args)
 	if err != nil {
 		return err
@@ -1465,27 +1536,215 @@ func openBrowser(url string) error {
 	return c.Start()
 }
 
+func printDeployHelp() {
+	fmt.Println("Usage: nd deploy [app_id] [flags]")
+	fmt.Println("\nBuild and deploy an application, streaming status until completion.")
+	fmt.Println("\nFlags:")
+	fmt.Println("  -a, --app <app_id>         Target application ID (optional if linked)")
+	fmt.Println("  -r, --rebuild              Rebuild container images from scratch")
+	fmt.Println("  -f, --force                Pull latest Git changes before deploying")
+	fmt.Println("  --timeout, --wait <dur>    Max wait time for completion (default: 15m, e.g. 5m or 300)")
+	fmt.Println("  --no-wait                  Start deployment and return immediately")
+	fmt.Println("  -j, --json                 Output result as JSON")
+}
+
+func parseTimeoutArg(val string) (time.Duration, error) {
+	val = strings.TrimSpace(val)
+	if val == "" {
+		return 0, fmt.Errorf("timeout duration cannot be empty")
+	}
+	if secs, err := strconv.Atoi(val); err == nil {
+		if secs < 0 {
+			return 0, fmt.Errorf("invalid negative timeout: %s", val)
+		}
+		return time.Duration(secs) * time.Second, nil
+	}
+	d, err := time.ParseDuration(val)
+	if err != nil || d < 0 {
+		return 0, fmt.Errorf("invalid timeout duration %q (use e.g. 5m, 300s, or 300)", val)
+	}
+	return d, nil
+}
+
 func parseDeployFlags(args []string) (rebuild bool, force bool, cleanArgs []string) {
-	for _, a := range args {
-		if a == "--rebuild" || a == "-r" {
+	rebuild, force, _, _, cleanArgs, _ = parseDeployOptions(args)
+	return rebuild, force, cleanArgs
+}
+
+func parseDeployOptions(args []string) (rebuild bool, force bool, waitTimeout time.Duration, noWait bool, cleanArgs []string, err error) {
+	waitTimeout = 15 * time.Minute
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		switch {
+		case a == "--rebuild" || a == "-r":
 			rebuild = true
-		} else if a == "--force" || a == "-f" {
+		case a == "--force" || a == "-f":
 			force = true
-		} else {
+		case a == "--no-wait":
+			noWait = true
+			waitTimeout = 0
+		case (a == "--timeout" || a == "--wait") && i+1 < len(args):
+			i++
+			d, perr := parseTimeoutArg(args[i])
+			if perr != nil {
+				return false, false, 0, false, nil, perr
+			}
+			waitTimeout = d
+			noWait = d == 0
+		case strings.HasPrefix(a, "--timeout="):
+			d, perr := parseTimeoutArg(strings.TrimPrefix(a, "--timeout="))
+			if perr != nil {
+				return false, false, 0, false, nil, perr
+			}
+			waitTimeout = d
+			noWait = d == 0
+		case strings.HasPrefix(a, "--wait="):
+			d, perr := parseTimeoutArg(strings.TrimPrefix(a, "--wait="))
+			if perr != nil {
+				return false, false, 0, false, nil, perr
+			}
+			waitTimeout = d
+			noWait = d == 0
+		case (a == "-a" || a == "--app") && i+1 < len(args):
+			cleanArgs = append(cleanArgs, a, args[i+1])
+			i++
+		case strings.HasPrefix(a, "--app=") || strings.HasPrefix(a, "-a="):
+			cleanArgs = append(cleanArgs, a)
+		case strings.HasPrefix(a, "-"):
+			return false, false, 0, false, nil, fmt.Errorf("unknown flag %q (run 'nd deploy --help' for usage)", a)
+		default:
 			cleanArgs = append(cleanArgs, a)
 		}
 	}
-	return rebuild, force, cleanArgs
+	return rebuild, force, waitTimeout, noWait, cleanArgs, nil
+}
+
+type deployPollResult struct {
+	Completed bool
+	OK        bool
+	TimedOut  bool
+	DurationS float64
+	Tail      string
+}
+
+func waitForDeployCompletion(cl *client.Client, appID, jobID string, initialDuration float64, waitTimeout time.Duration, streamOutput bool) (deployPollResult, error) {
+	if jobID == "" || waitTimeout <= 0 {
+		return deployPollResult{TimedOut: true, DurationS: initialDuration}, nil
+	}
+	start := time.Now()
+	deadline := start.Add(waitTimeout)
+	offset := 0
+	var collected strings.Builder
+	consecutiveErrs := 0
+
+	for {
+		remaining := time.Until(deadline)
+		if remaining <= 0 {
+			dur := initialDuration + time.Since(start).Seconds()
+			return deployPollResult{TimedOut: true, DurationS: dur, Tail: truncateTailString(collected.String(), 40)}, nil
+		}
+		pollWait := int(remaining.Seconds())
+		if pollWait > 15 {
+			pollWait = 15
+		}
+		if pollWait < 1 {
+			pollWait = 1
+		}
+
+		apiURL := fmt.Sprintf("/api/v1/apps/%s/deploy-logs?job_id=%s&since_offset=%d&wait_seconds=%d",
+			url.PathEscape(appID), url.QueryEscape(jobID), offset, pollWait)
+		httpTimeout := time.Duration(pollWait)*time.Second + 15*time.Second
+		body, status, err := cl.DoWithTimeout("GET", apiURL, nil, httpTimeout)
+		if err != nil {
+			consecutiveErrs++
+			if consecutiveErrs >= 5 || time.Now().After(deadline) {
+				return deployPollResult{TimedOut: true, DurationS: initialDuration + time.Since(start).Seconds()}, err
+			}
+			time.Sleep(1 * time.Second)
+			continue
+		}
+		// Legacy servers / mock endpoints without /deploy-logs should fall back immediately to timeout status.
+		if status == 404 {
+			return deployPollResult{TimedOut: true, DurationS: initialDuration + time.Since(start).Seconds()}, nil
+		}
+		if status >= 400 {
+			consecutiveErrs++
+			if consecutiveErrs >= 5 || time.Now().After(deadline) {
+				return deployPollResult{TimedOut: true, DurationS: initialDuration + time.Since(start).Seconds()}, fmt.Errorf("deploy status check failed: %s", client.JSONError(body))
+			}
+			time.Sleep(1 * time.Second)
+			continue
+		}
+
+		var poll struct {
+			JobID      string  `json:"job_id"`
+			Running    bool    `json:"running"`
+			OK         bool    `json:"ok"`
+			DurationS  float64 `json:"duration_s"`
+			NextOffset int     `json:"next_offset"`
+			NewOutput  string  `json:"new_output"`
+		}
+		if uerr := json.Unmarshal(body, &poll); uerr != nil || poll.JobID == "" {
+			return deployPollResult{TimedOut: true, DurationS: initialDuration + time.Since(start).Seconds()}, nil
+		}
+		consecutiveErrs = 0
+
+		if poll.NewOutput != "" {
+			collected.WriteString(poll.NewOutput)
+			if streamOutput {
+				fmt.Print(poll.NewOutput)
+				if !strings.HasSuffix(poll.NewOutput, "\n") {
+					fmt.Println()
+				}
+			}
+		}
+		if poll.NextOffset > offset {
+			offset = poll.NextOffset
+		}
+
+		if !poll.Running {
+			dur := poll.DurationS
+			if dur <= 0 {
+				dur = initialDuration + time.Since(start).Seconds()
+			}
+			return deployPollResult{
+				Completed: true,
+				OK:        poll.OK,
+				DurationS: dur,
+				Tail:      truncateTailString(collected.String(), 60),
+			}, nil
+		}
+	}
+}
+
+func truncateTailString(s string, maxLines int) string {
+	lines := strings.Split(s, "\n")
+	if len(lines) <= maxLines {
+		return s
+	}
+	return strings.Join(lines[len(lines)-maxLines:], "\n")
 }
 
 // RunDeploy triggers a redeploy for an app.
 func RunDeploy(cl *client.Client, args []string) error {
+	if HasHelpOption(args) {
+		printDeployHelp()
+		return nil
+	}
 	jsonOut, args := extractJSONFlag(args)
-	rebuild, force, cleanArgs := parseDeployFlags(args)
-
-	appID, _, err := resolveAppID(cleanArgs)
+	rebuild, force, waitTimeout, noWait, cleanArgs, err := parseDeployOptions(args)
 	if err != nil {
 		return err
+	}
+
+	appID, rem, err := resolveAppID(cleanArgs)
+	if err != nil {
+		return err
+	}
+	for _, a := range rem {
+		if strings.HasPrefix(a, "-") {
+			return fmt.Errorf("unknown flag %q (run 'nd deploy --help' for usage)", a)
+		}
 	}
 	if !jsonOut {
 		if rebuild && force {
@@ -1499,7 +1758,23 @@ func RunDeploy(cl *client.Client, args []string) error {
 		}
 	}
 
-	deployArgs := map[string]interface{}{"wait_seconds": 120}
+	initWaitSec := 0
+	httpTimeout := 30 * time.Second
+	if !noWait {
+		initWaitSec = int(waitTimeout.Seconds())
+		if initWaitSec < 1 {
+			initWaitSec = 1
+		}
+		if initWaitSec > 60 {
+			initWaitSec = 60
+		}
+		httpTimeout = time.Duration(initWaitSec)*time.Second + 30*time.Second
+		if httpTimeout < 90*time.Second {
+			httpTimeout = 90 * time.Second
+		}
+	}
+
+	deployArgs := map[string]interface{}{"wait_seconds": initWaitSec}
 	if rebuild {
 		deployArgs["rebuild"] = true
 	}
@@ -1507,7 +1782,7 @@ func RunDeploy(cl *client.Client, args []string) error {
 		deployArgs["git_pull"] = true
 	}
 
-	body, status, err := cl.DoWithTimeout("POST", fmt.Sprintf("/api/v1/apps/%s/deploy", url.PathEscape(appID)), deployArgs, 3*time.Minute)
+	body, status, err := cl.DoWithTimeout("POST", fmt.Sprintf("/api/v1/apps/%s/deploy", url.PathEscape(appID)), deployArgs, httpTimeout)
 	if err != nil {
 		return err
 	}
@@ -1530,7 +1805,37 @@ func RunDeploy(cl *client.Client, args []string) error {
 	_ = json.Unmarshal(body, &data)
 
 	deployStatus := "success"
-	if data.Error != "" || (!data.OK && data.Status != "started") {
+	if data.Error != "" {
+		deployStatus = "failed"
+	} else if !noWait && (data.Status == "timeout" || (data.Status == "started" && data.JobID != "")) && waitTimeout > 0 {
+		if !jsonOut && data.Status == "timeout" {
+			ui.Step("Build still running, waiting up to %s for Job %s...", waitTimeout.Round(time.Second), ui.Cyan(data.JobID))
+		}
+		pollRes, pollErr := waitForDeployCompletion(cl, appID, data.JobID, data.DurationS, waitTimeout, !jsonOut)
+		if pollRes.Completed {
+			data.DurationS = pollRes.DurationS
+			if pollRes.Tail != "" {
+				data.OutputTail = pollRes.Tail
+			}
+			if pollRes.OK {
+				data.OK = true
+				deployStatus = "success"
+			} else {
+				data.OK = false
+				deployStatus = "failed"
+			}
+		} else {
+			if pollRes.DurationS > data.DurationS {
+				data.DurationS = pollRes.DurationS
+			}
+			if pollErr != nil && data.Message == "" {
+				data.Message = pollErr.Error()
+			}
+			deployStatus = "timeout"
+		}
+	} else if noWait && data.Status == "started" {
+		deployStatus = "started"
+	} else if !data.OK && data.Status != "started" {
 		deployStatus = "failed"
 		if data.Status == "timeout" {
 			deployStatus = "timeout"
@@ -1565,6 +1870,11 @@ func RunDeploy(cl *client.Client, args []string) error {
 		ui.Warn("%s", data.GitSyncWarning)
 	}
 
+	if deployStatus == "started" {
+		ui.Success("Deployment started (Job ID: %s). Follow it with: nd logs %s --deploy -f", ui.Cyan(data.JobID), appID)
+		return nil
+	}
+
 	if deployStatus == "failed" {
 		if data.OutputTail != "" {
 			fmt.Println(data.OutputTail)
@@ -1588,6 +1898,11 @@ func RunDeploy(cl *client.Client, args []string) error {
 //   nd logs [app_id] [-n lines] [-f/--follow]
 //   nd logs --deploy [app_id] [-f/--follow]
 func RunLogs(cl *client.Client, args []string) error {
+	if HasHelpOption(args) {
+		fmt.Println("Usage: nd logs [app_id] [-f|--follow] [-d|--deploy] [-e|--error] [-s|--service <svc>] [-n <lines>]")
+		fmt.Println("\nStream application container logs, build/deploy job logs (--deploy), or error logs (--error).")
+		return nil
+	}
 	lines := 100
 	follow := false
 	isDeploy := false
@@ -1648,7 +1963,7 @@ func RunLogs(cl *client.Client, args []string) error {
 		if wsErr == nil {
 			defer ws.Close()
 			if !follow {
-				_ = ws.SetReadDeadline(time.Now().Add(1500 * time.Millisecond))
+				_ = ws.SetReadDeadline(time.Now().Add(2 * time.Second))
 			}
 			for {
 				msgType, data, rerr := ws.ReadMessage()
@@ -1657,9 +1972,12 @@ func RunLogs(cl *client.Client, args []string) error {
 				}
 				if msgType == websocket.TextMessage || msgType == websocket.BinaryMessage {
 					os.Stdout.Write(data)
-				}
-				if !follow {
-					return nil
+					if len(data) > 0 && data[len(data)-1] != '\n' {
+						fmt.Println()
+					}
+					if !follow {
+						_ = ws.SetReadDeadline(time.Now().Add(2 * time.Second))
+					}
 				}
 			}
 		}
@@ -1748,9 +2066,13 @@ func RunLogs(cl *client.Client, args []string) error {
 }
 
 func runDeployLogs(cl *client.Client, appID string, follow bool) error {
+	activeJobID := ""
 	fetchTail := func(offset int, waitSec int) (output string, nextOffset int, running bool, err error) {
 		apiURL := fmt.Sprintf("/api/v1/apps/%s/deploy-logs?since_offset=%d&wait_seconds=%d",
 			url.PathEscape(appID), offset, waitSec)
+		if activeJobID != "" {
+			apiURL += "&job_id=" + url.QueryEscape(activeJobID)
+		}
 		body, status, doErr := cl.Do("GET", apiURL, nil)
 		if doErr != nil {
 			return "", offset, false, doErr
@@ -1768,6 +2090,7 @@ func runDeployLogs(cl *client.Client, appID string, follow bool) error {
 			NewOutput  string `json:"new_output"`
 		}
 		if json.Unmarshal(body, &streamData) == nil && streamData.JobID != "" {
+			activeJobID = streamData.JobID
 			return streamData.NewOutput, streamData.NextOffset, streamData.Running, nil
 		}
 
@@ -2057,8 +2380,10 @@ func readExecStdin(stdinFlag bool, f *os.File) string {
 // RunServerExec executes a command directly on the panel host server (admin + allow_server_exec required).
 // Usage: nd server-exec <command...>
 func RunServerExec(cl *client.Client, args []string) error {
-	if len(args) == 0 {
-		return fmt.Errorf("usage: nd server-exec <command...>")
+	if len(args) == 0 || IsOfflineHelp("server-exec", args) {
+		fmt.Println("Usage: nd server-exec <command...>  [admin]")
+		fmt.Println("\nExecute a shell command directly on the host VPS (requires admin allow_server_exec).")
+		return nil
 	}
 	if err := requireAdminRole(cl, "nd server-exec"); err != nil {
 		return err
@@ -2190,6 +2515,11 @@ func resolveEnvAppAndArgs(sub string, args []string) (string, []string, error) {
 
 // RunEnv handles: nd env list [app_id] [--json] | nd env set [app_id] KEY=VALUE ...
 func RunEnv(cl *client.Client, args []string) error {
+	if HasHelpOption(args) {
+		fmt.Println("Usage: nd env <list|get|set|unset> [app_id] [KEY|KEY=VALUE ...] [--json]")
+		fmt.Println("\nInspect or update application environment variables.")
+		return nil
+	}
 	jsonOut, args := extractJSONFlag(args)
 	if len(args) < 1 {
 		return fmt.Errorf("usage: nd env list [app_id] [--json] | nd env get [app_id] [KEY] | nd env set [app_id] KEY=VALUE ... | nd env unset [app_id] KEY ...")
@@ -2326,6 +2656,11 @@ func RunEnv(cl *client.Client, args []string) error {
 //   nd domain add [app_id] <domain> [-s service] [-p port] [--no-https] [--www]
 //   nd domain delete [app_id] <domain|id>
 func RunDomain(cl *client.Client, args []string) error {
+	if HasHelpOption(args) {
+		fmt.Println("Usage: nd domain <list|add|rm> [app_id] [domain] [-s service] [-p port] [--no-https] [--www] [--json]")
+		fmt.Println("\nManage reverse-proxy domains routed to an application.")
+		return nil
+	}
 	jsonOut, cleanArgs := extractJSONFlag(args)
 	if len(cleanArgs) == 0 {
 		appID, _, err := resolveAppID(nil)
@@ -2669,9 +3004,31 @@ func resolveAppAndService(args []string, explicitService string) (string, string
 	return appID, service, nil
 }
 
+func rejectUnknownAppFlags(args []string, cmdName string) error {
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		if (a == "-a" || a == "--app") && i+1 < len(args) {
+			i++
+			continue
+		}
+		if strings.HasPrefix(a, "--app=") || strings.HasPrefix(a, "-a=") {
+			continue
+		}
+		if strings.HasPrefix(a, "-") {
+			return fmt.Errorf("unknown flag %q (run 'nd %s --help' for usage)", a, cmdName)
+		}
+	}
+	return nil
+}
+
 // RunStop stops an app or a specific service container.
 // Usage: nd stop [app_id] [service] [-s <service>]
 func RunStop(cl *client.Client, args []string) error {
+	if HasHelpOption(args) {
+		fmt.Println("Usage: nd stop [app_id] [service] [-s <service>] [-a <app_id>]")
+		fmt.Println("\nStop all services of an application or a single Compose service.")
+		return nil
+	}
 	service := ""
 	var cleanArgs []string
 	for i := 0; i < len(args); i++ {
@@ -2683,6 +3040,9 @@ func RunStop(cl *client.Client, args []string) error {
 		} else {
 			cleanArgs = append(cleanArgs, args[i])
 		}
+	}
+	if err := rejectUnknownAppFlags(cleanArgs, "stop"); err != nil {
+		return err
 	}
 
 	appID, service, err := resolveAppAndService(cleanArgs, service)
@@ -2714,6 +3074,14 @@ func RunStop(cl *client.Client, args []string) error {
 // RunDown stops and removes application containers.
 // Usage: nd down [app_id]
 func RunDown(cl *client.Client, args []string) error {
+	if HasHelpOption(args) {
+		fmt.Println("Usage: nd down [app_id] [-a <app_id>]")
+		fmt.Println("\nStop and remove all running containers for an application.")
+		return nil
+	}
+	if err := rejectUnknownAppFlags(args, "down"); err != nil {
+		return err
+	}
 	appID, _, err := resolveAppID(args)
 	if err != nil {
 		return err
@@ -2734,6 +3102,11 @@ func RunDown(cl *client.Client, args []string) error {
 // RunRestart restarts an app or a specific service container.
 // Usage: nd restart [app_id] [service] [-s <service>] [--recreate]
 func RunRestart(cl *client.Client, args []string) error {
+	if HasHelpOption(args) {
+		fmt.Println("Usage: nd restart [app_id] [service] [-s <service>] [--recreate|-r] [-a <app_id>]")
+		fmt.Println("\nRestart an application or recreate containers for a specific service.")
+		return nil
+	}
 	service := ""
 	recreate := false
 	var cleanArgs []string
@@ -2748,6 +3121,9 @@ func RunRestart(cl *client.Client, args []string) error {
 		} else {
 			cleanArgs = append(cleanArgs, args[i])
 		}
+	}
+	if err := rejectUnknownAppFlags(cleanArgs, "restart"); err != nil {
+		return err
 	}
 
 	appID, service, err := resolveAppAndService(cleanArgs, service)

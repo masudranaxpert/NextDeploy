@@ -24,6 +24,7 @@ function Composer({
   onSubmit,
   onStop,
   running = false,
+  disabled = false,
   placeholder = "Keep going, or change direction…",
   textareaProps,
   leading,
@@ -46,6 +47,7 @@ function Composer({
   onSubmit?: (value: string) => void
   onStop?: () => void
   running?: boolean
+  disabled?: boolean
   placeholder?: string
   textareaProps?: Pick<React.ComponentProps<"textarea">, "id" | "aria-label" | "aria-labelledby" | "aria-describedby">
   leading?: React.ReactNode
@@ -64,9 +66,8 @@ function Composer({
 }) {
   const textarea = React.useRef<HTMLTextAreaElement>(null)
   const listRef = React.useRef<HTMLDivElement>(null)
-  const ready = canSubmit ?? value.trim().length > 0
-  const stops = running && !ready
-  const Icon = stops ? Square : ArrowUp
+  const mentionListRef = React.useRef<HTMLDivElement>(null)
+  const ready = !disabled && (canSubmit ?? value.trim().length > 0)
 
   // Slash commands autocomplete state
   const [slashIndex, setSlashIndex] = React.useState(0)
@@ -103,6 +104,14 @@ function Composer({
 
   React.useEffect(() => setMentionIndex(0), [mention?.query])
 
+  React.useEffect(() => {
+    if (!mentionOpen || !mentionListRef.current) return
+    const activeEl = mentionListRef.current.querySelector<HTMLElement>(
+      `[data-mention-idx="${mentionIndex}"]`
+    )
+    activeEl?.scrollIntoView({ block: "nearest" })
+  }, [mentionIndex, mentionOpen])
+
   const applyMention = (path: string) => {
     if (!mention) return
     const el = textarea.current
@@ -138,7 +147,7 @@ function Composer({
     )
     // Commands first, then skills; order inside a group is omp's own.
     return [...list].sort((a, b) => group(a) - group(b))
-  }, [slashQuery, slashCommands, slashActions])
+  }, [slashQuery, value, slashCommands, slashActions])
 
   React.useEffect(() => {
     if (slashQuery !== null && filteredCommands.length > 0) {
@@ -151,7 +160,7 @@ function Composer({
 
   React.useEffect(() => {
     if (slashOpen && listRef.current) {
-      const activeEl = listRef.current.children[slashIndex] as HTMLElement
+      const activeEl = listRef.current.querySelector<HTMLElement>(`[data-slash-idx="${slashIndex}"]`)
       if (activeEl) {
         activeEl.scrollIntoView({ block: "nearest" })
       }
@@ -181,7 +190,7 @@ function Composer({
   }, [resize])
 
   const submit = () => {
-    if (!ready) return
+    if (!ready || disabled) return
     setSlashOpen(false)
     onSubmit?.(value)
   }
@@ -213,7 +222,7 @@ function Composer({
           className="absolute bottom-full left-0 z-50 mb-2 w-full max-w-[560px] overflow-hidden rounded-lg border border-white/[0.12] bg-[#0c0d0e] p-1.5 shadow-2xl animate-in fade-in-0 zoom-in-95 duration-100"
         >
           <p className="px-2.5 pt-1 pb-1 text-[10px] font-semibold tracking-wider text-zinc-500 uppercase">Files in this directory</p>
-          <div className="scrollbar-thin flex max-h-64 flex-col gap-0.5 overflow-x-hidden overflow-y-auto" role="listbox">
+          <div ref={mentionListRef} className="scrollbar-thin flex max-h-64 flex-col gap-0.5 overflow-x-hidden overflow-y-auto" role="listbox">
             {mentionItems.map((path, i) => {
               const slash = path.lastIndexOf("/")
               return (
@@ -221,10 +230,8 @@ function Composer({
                   key={path}
                   type="button"
                   role="option"
+                  data-mention-idx={i}
                   aria-selected={i === mentionIndex}
-                  ref={(el) => {
-                    if (el && i === mentionIndex) el.scrollIntoView({ block: "nearest" })
-                  }}
                   onMouseDown={(e) => e.preventDefault()}
                   onClick={() => applyMention(path)}
                   className={cn(
@@ -264,6 +271,8 @@ function Composer({
               )}
               <button
                 type="button"
+                data-slash-idx={i}
+                onMouseDown={(e) => e.preventDefault()}
                 onClick={() => applySlashCommand(cmd)}
                 className={cn(
                   "flex w-full cursor-pointer items-start justify-between gap-2 rounded-md px-2.5 py-1.5 min-h-9 text-left text-xs transition-colors outline-none",
@@ -305,6 +314,7 @@ function Composer({
             {...textareaProps}
             ref={textarea}
             rows={1}
+            disabled={disabled}
             value={value}
             placeholder={placeholder}
             onChange={(event) => {
@@ -377,24 +387,34 @@ function Composer({
               }
             }}
             className={cn(
-              "scrollbar-thin max-h-50 min-w-0 flex-1 resize-none bg-transparent py-1 text-left text-[15px] leading-6 md:text-sm text-foreground outline-none placeholder:overflow-hidden placeholder:text-ellipsis placeholder:whitespace-nowrap placeholder:text-muted-foreground"
+              "scrollbar-thin max-h-50 min-w-0 flex-1 resize-none bg-transparent py-1 text-left text-[15px] leading-6 md:text-sm text-foreground outline-none placeholder:overflow-hidden placeholder:text-ellipsis placeholder:whitespace-nowrap placeholder:text-muted-foreground disabled:cursor-not-allowed disabled:opacity-50"
             )}
           />
+          {running && (
+            <Button
+              size="icon"
+              aria-label={stopLabel}
+              title={stopLabel}
+              onClick={onStop}
+              className="shrink-0 rounded-md bg-destructive/15 text-destructive transition-colors hover:bg-destructive/25 cursor-pointer"
+            >
+              <Square className="size-3 fill-current" />
+            </Button>
+          )}
           <Button
             size="icon"
-            aria-label={stops ? stopLabel : sendLabel}
-            disabled={!stops && !ready}
-            onClick={stops ? onStop : submit}
+            aria-label={sendLabel}
+            title={sendLabel}
+            disabled={!ready}
+            onClick={submit}
             className={cn(
               "shrink-0 rounded-md bg-transparent transition-colors hover:bg-accent",
-              stops
-                ? "text-muted-foreground hover:text-foreground"
-                : ready
-                  ? "text-foreground"
-                  : "text-muted-foreground/50 hover:bg-transparent disabled:opacity-100"
+              ready
+                ? "text-foreground"
+                : "text-muted-foreground/50 hover:bg-transparent disabled:opacity-100"
             )}
           >
-            <Icon className={cn("size-4", stops && "size-2.5 fill-current")} />
+            <ArrowUp className="size-4" />
           </Button>
         </div>
       </div>
@@ -476,10 +496,10 @@ function ComposerPick<T extends string>({
   const onSearchKey = (e: React.KeyboardEvent<HTMLInputElement>) => {
     if (e.key === "ArrowDown") {
       e.preventDefault()
-      setActive((i) => Math.min(i + 1, filtered.length - 1))
+      if (filtered.length > 0) setActive((i) => Math.min(i + 1, filtered.length - 1))
     } else if (e.key === "ArrowUp") {
       e.preventDefault()
-      setActive((i) => Math.max(i - 1, 0))
+      if (filtered.length > 0) setActive((i) => Math.max(i - 1, 0))
     } else if (e.key === "Enter") {
       e.preventDefault()
       const pick = filtered[active] ?? filtered[0]
