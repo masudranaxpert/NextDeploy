@@ -2,6 +2,9 @@ import { renderHook, act, waitFor, render, screen, fireEvent, cleanup } from '@t
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { useCopilot } from '../features/copilot/useCopilot';
 import { FormDialog } from '../features/copilot/FormDialog';
+import { QueueTray } from '../features/copilot/QueueTray';
+import { Composer } from '../components/ui/composer';
+import { ProviderAuthModal } from '../features/copilot/ProviderAuthModal';
 
 class MockEventSource {
   static instances: MockEventSource[] = [];
@@ -41,6 +44,7 @@ describe('useCopilot & FormDialog', () => {
   let fetchMock: ReturnType<typeof vi.fn>;
 
   beforeEach(() => {
+    localStorage.clear();
     MockEventSource.instances = [];
     historyPayload = {
       active: false,
@@ -291,6 +295,179 @@ describe('useCopilot & FormDialog', () => {
     expect(onSubmit).toHaveBeenCalledWith({
       env: 'production',
       mode: 'safe',
+    });
+  });
+
+  it('QueueTray stays hidden when queue is empty and Composer keeps stop/send clean while running', () => {
+    const onDeliverNow = vi.fn();
+    const onPromote = vi.fn();
+    const onRemove = vi.fn();
+
+    const { container, rerender } = render(
+      <QueueTray
+        queue={{ steering: [], followUp: [], liveSteered: 0 }}
+        onDeliverNow={onDeliverNow}
+        onPromote={onPromote}
+        onRemove={onRemove}
+      />
+    );
+    expect(container.firstChild).toBeNull();
+
+    rerender(
+      <QueueTray
+        queue={{ steering: ['check nginx'], followUp: ['summarize logs'], liveSteered: 0 }}
+        onDeliverNow={onDeliverNow}
+        onPromote={onPromote}
+        onRemove={onRemove}
+      />
+    );
+    expect(screen.getByText('Steer queued')).toBeInTheDocument();
+    expect(screen.getByText('Follow-up queued')).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole('button', { name: /send now/i }));
+    expect(onDeliverNow).toHaveBeenCalledTimes(1);
+
+    fireEvent.click(screen.getByRole('button', { name: /^steer$/i }));
+    expect(onPromote).toHaveBeenCalledWith('summarize logs');
+
+    fireEvent.click(screen.getByRole('button', { name: /remove and edit queued steer/i }));
+    expect(onRemove).toHaveBeenCalledWith('check nginx', 'steering');
+
+    cleanup();
+    const onStop = vi.fn();
+    const onSubmit = vi.fn();
+    const { rerender: rerenderComposer } = render(
+      <Composer
+        value=""
+        onValueChange={() => {}}
+        onStop={onStop}
+        onSubmit={onSubmit}
+        running={true}
+        sendLabel="Steer"
+      />
+    );
+    expect(screen.getByRole('button', { name: 'Stop' })).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: 'Steer' })).toBeNull();
+
+    rerenderComposer(
+      <Composer
+        value="check logs"
+        onValueChange={() => {}}
+        onStop={onStop}
+        onSubmit={onSubmit}
+        running={true}
+        sendLabel="Steer"
+      />
+    );
+    expect(screen.getByRole('button', { name: 'Stop' })).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Steer' })).toBeEnabled();
+  });
+
+  it('ProviderAuthModal unifies OAuth & API keys under Providers, uses short tab names, and persists Settings busyMode', async () => {
+    const onSaveProviders = vi.fn().mockResolvedValue(true);
+    const onStartOAuth = vi.fn();
+    const onBusyModeChange = vi.fn();
+    const onSetEngineSetting = vi.fn().mockResolvedValue(undefined);
+
+    render(
+      <ProviderAuthModal
+        isOpen={true}
+        onClose={() => {}}
+        providers={{ deepseek: { configured: true, maskedKey: 'sk-1••••9999' } }}
+        loginProviders={[
+          { id: 'anthropic', name: 'Anthropic', authenticated: false },
+          { id: 'github-copilot', name: 'GitHub Copilot', authenticated: true },
+        ]}
+        oauthPrompt={null}
+        onStartOAuth={onStartOAuth}
+        onSubmitOAuthInput={vi.fn().mockResolvedValue(true)}
+        onRemoveProvider={vi.fn().mockResolvedValue(undefined)}
+        onSaveProviders={onSaveProviders}
+        engineSettings={{ fastMode: false, autoCompaction: true, autoRetry: true, busyMode: 'steer' }}
+        onSetEngineSetting={onSetEngineSetting}
+        busyMode="steer"
+        onBusyModeChange={onBusyModeChange}
+      />
+    );
+
+    // Three concise tabs: Providers, Settings, Secrets (no separate API Keys tab)
+    expect(screen.getByRole('tab', { name: /providers/i })).toBeInTheDocument();
+    expect(screen.getByRole('tab', { name: /^settings$/i })).toBeInTheDocument();
+    expect(screen.getByRole('tab', { name: /^secrets$/i })).toBeInTheDocument();
+    expect(screen.queryByRole('tab', { name: /api keys/i })).toBeNull();
+
+    // Anthropic supports both Sign in and API Key inline inside Providers tab
+    expect(screen.getByText('Anthropic')).toBeInTheDocument();
+    const apiKeyButtons = screen.getAllByRole('button', { name: /api key/i });
+    expect(apiKeyButtons.length).toBeGreaterThan(0);
+    fireEvent.click(apiKeyButtons[0]);
+
+    const keyInput = screen.getByPlaceholderText('sk-ant-...');
+    fireEvent.change(keyInput, { target: { value: 'sk-ant-test123' } });
+    fireEvent.click(screen.getByRole('button', { name: /^save$/i }));
+    await waitFor(() => {
+      expect(onSaveProviders).toHaveBeenCalledWith({ anthropic_api_key: 'sk-ant-test123' });
+    });
+
+    // Settings tab exposes Busy Send Behavior (Steer vs Follow-up) and Engine Behavior toggles
+    fireEvent.click(screen.getByRole('tab', { name: /^settings$/i }));
+    const followUpRadio = screen.getByRole('radio', { name: /follow-up/i });
+    fireEvent.click(followUpRadio);
+    expect(onBusyModeChange).toHaveBeenCalledWith('followUp');
+
+    const fastSwitch = screen.getByRole('switch', { name: /fast mode/i });
+    fireEvent.click(fastSwitch);
+    await waitFor(() => {
+      expect(onSetEngineSetting).toHaveBeenCalledWith('fast_mode', true);
+    });
+  });
+
+  it('useCopilot honors persisted Follow-up busyMode from /api/v1/copilot/settings when sending mid-turn', async () => {
+    fetchMock.mockImplementation(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      if (url === '/api/v1/copilot/settings') {
+        if (init?.method === 'POST') {
+          return jsonResp({ fastMode: false, autoCompaction: true, autoRetry: true, busyMode: 'followUp' });
+        }
+        return jsonResp({ fastMode: false, autoCompaction: true, autoRetry: true, busyMode: 'followUp' });
+      }
+      if (url === '/api/v1/copilot/status') {
+        return jsonResp({
+          running: true,
+          active: true,
+          autonomyMode: 'write',
+          activeSessionPath: '/data/sessions/s1.jsonl',
+          activeSessionId: 's1',
+        });
+      }
+      if (url === '/api/v1/copilot/models') {
+        return jsonResp({ active: 'gpt-5', thinkingLevel: 'low', availableThinkingLevels: ['low'], models: [] });
+      }
+      if (url === '/api/v1/copilot/commands') return jsonResp({ commands: [] });
+      if (url === '/api/v1/copilot/workdir') return jsonResp({ kind: 'root', path: '/data/sites' });
+      if (url === '/api/v1/copilot/providers') return jsonResp({ loginProviders: [] });
+      if (url === '/api/v1/copilot/subagents') return jsonResp({ subagents: [] });
+      if (url === '/api/v1/copilot/sessions') return jsonResp({ sessions: [] });
+      if (url === '/api/v1/copilot/history') return jsonResp({ active: true, messages: [] });
+      return jsonResp({ ok: true });
+    });
+
+    const { result } = renderHook(() => useCopilot());
+    await waitFor(() => {
+      expect(result.current.busyMode).toBe('followUp');
+      expect(result.current.isProcessing).toBe(true);
+    });
+
+    await act(async () => {
+      await result.current.sendPrompt('run after current');
+    });
+
+    const queueCall = fetchMock.mock.calls.find(([u]) => u === '/api/v1/copilot/queue');
+    expect(queueCall).toBeDefined();
+    expect(JSON.parse(String(queueCall?.[1]?.body))).toEqual({
+      message: 'run after current',
+      mode: 'followUp',
+      images: [],
     });
   });
 });

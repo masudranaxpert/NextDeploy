@@ -259,6 +259,8 @@ export function HextaAICanvas({
     setThinkingLevel,
     workDir,
     setWorkDir,
+    engineSettings,
+    setEngineSetting,
     compactContext,
     reloadSkills,
     handoffChat,
@@ -1055,13 +1057,10 @@ export function HextaAICanvas({
                 </div>
               </div>
             )}
-            {/* Live Steer / Follow-up Queue Tray */}
+            {/* Queued Steer / Follow-up Messages */}
             {!isViewingOtherWhileBusy && (
               <QueueTray
                 queue={queue}
-                isProcessing={isProcessing}
-                busyMode={busyMode}
-                onBusyModeChange={setBusyMode}
                 onDeliverNow={() => void deliverQueuedNow()}
                 onPromote={(msg) => void promoteQueued(msg)}
                 onRemove={(msg, qType) => void handleRemoveQueued(msg, qType)}
@@ -1106,8 +1105,8 @@ export function HextaAICanvas({
                   ? "Read-only preview — switch back to the running chat to send…"
                   : isProcessing
                     ? busyMode === "steer"
-                      ? "Type to steer the current turn (interrupts next step)…"
-                      : "Type a follow-up message (runs after turn finishes)…"
+                      ? "Steer mode: interrupts next step…"
+                      : "Follow-up mode: runs after this turn…"
                     : "Ask NextDeploy AI, or type / for skills and commands…"
               }
               canSubmit={!isViewingOtherWhileBusy && (value.trim().length > 0 || images.length > 0)}
@@ -1316,7 +1315,7 @@ export function HextaAICanvas({
         </aside>
       )}
 
-      {/* Provider Auth & BYOK Modal */}
+      {/* AI & Copilot Settings Modal */}
       {isSettingsOpen && (
         <ProviderAuthModal
           isOpen={isSettingsOpen}
@@ -1333,6 +1332,10 @@ export function HextaAICanvas({
           onSubmitOAuthInput={submitOAuthInput}
           onRemoveProvider={removeProvider}
           onSaveProviders={saveProviders}
+          engineSettings={engineSettings}
+          onSetEngineSetting={setEngineSetting}
+          busyMode={busyMode}
+          onBusyModeChange={setBusyMode}
         />
       )}
     </div>

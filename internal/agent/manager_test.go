@@ -322,3 +322,23 @@ func TestAbortUnblocksAllPendingUIAndResetsState(t *testing.T) {
 		t.Fatalf("expected live turn cleared after Abort, got %+v", snap)
 	}
 }
+
+func TestEngineSettingsBusyModePersistence(t *testing.T) {
+	mgr, _ := newPluginTestManager(t)
+	ctx := context.Background()
+
+	def := mgr.GetEngineSettings(ctx)
+	if def.BusyMode != "steer" {
+		t.Fatalf("expected default BusyMode 'steer', got %q", def.BusyMode)
+	}
+	if err := mgr.SetBusyMode(ctx, "invalid"); err == nil {
+		t.Fatal("expected error for invalid busyMode")
+	}
+	if err := mgr.SetBusyMode(ctx, "followUp"); err != nil {
+		t.Fatalf("SetBusyMode followUp failed: %v", err)
+	}
+	updated := mgr.GetEngineSettings(ctx)
+	if updated.BusyMode != "followUp" {
+		t.Fatalf("expected persisted BusyMode 'followUp', got %q", updated.BusyMode)
+	}
+}

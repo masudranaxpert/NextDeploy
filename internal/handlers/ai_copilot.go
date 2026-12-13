@@ -341,6 +341,8 @@ func (p *Panel) CopilotGetProviders(c *fiber.Ctx) error {
 			out[strings.TrimSuffix(name, "_api_key")] = fiber.Map{"configured": true, "maskedKey": maskKey(v)}
 		} else if name == "ollama_host" {
 			out["ollama"] = fiber.Map{"configured": true, "host": v}
+		} else if name == "custom_base_url" {
+			out["custom_base_url"] = fiber.Map{"configured": true, "host": v}
 		}
 	}
 	return c.JSON(out)
@@ -768,7 +770,7 @@ func (p *Panel) CopilotGetSettings(c *fiber.Ctx) error {
 	return c.JSON(p.Copilot.GetEngineSettings(c.Context()))
 }
 
-// POST /api/v1/copilot/settings {key: fast_mode|auto_compaction|auto_retry, enabled}
+// POST /api/v1/copilot/settings {key: fast_mode|auto_compaction|auto_retry|busy_mode, enabled?, value?}
 func (p *Panel) CopilotSetSettings(c *fiber.Ctx) error {
 	if p.Copilot == nil {
 		return copilotUnavailable(c)
@@ -776,12 +778,19 @@ func (p *Panel) CopilotSetSettings(c *fiber.Ctx) error {
 	var req struct {
 		Key     string `json:"key"`
 		Enabled bool   `json:"enabled"`
+		Value   string `json:"value"`
 	}
 	if err := c.BodyParser(&req); err != nil {
 		return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": "Invalid request"})
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
+	if req.Key == "busy_mode" {
+		if err := p.Copilot.SetBusyMode(ctx, req.Value); err != nil {
+			return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": err.Error()})
+		}
+		return c.JSON(p.Copilot.GetEngineSettings(ctx))
+	}
 	if err := p.Copilot.SetEngineSetting(ctx, req.Key, req.Enabled); err != nil {
 		return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": err.Error()})
 	}

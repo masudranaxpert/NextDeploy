@@ -22,6 +22,8 @@ export interface ProviderStatus {
   host?: string;
 }
 
+export type BusyMode = 'steer' | 'followUp';
+
 export interface ProvidersConfig {
   loginProviders?: LoginProvider[];
   openai?: ProviderStatus;
@@ -34,6 +36,7 @@ export interface ProvidersConfig {
   groq?: ProviderStatus;
   mistral?: ProviderStatus;
   ollama?: ProviderStatus;
+  custom_base_url?: ProviderStatus;
   [key: string]: LoginProvider[] | ProviderStatus | undefined;
 }
 
@@ -156,6 +159,7 @@ export interface EngineSettings {
   fastMode: boolean;
   autoCompaction: boolean;
   autoRetry: boolean;
+  busyMode?: BusyMode;
 }
 
 export interface UiPrompt {

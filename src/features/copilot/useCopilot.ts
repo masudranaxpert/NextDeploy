@@ -35,6 +35,17 @@ interface ServerSession {
 }
 
 const EMPTY_QUEUE: QueueState = { steering: [], followUp: [], liveSteered: 0 };
+const BUSY_MODE_STORAGE_KEY = 'nd_copilot_busy_mode';
+
+function readStoredBusyMode(): 'steer' | 'followUp' {
+  try {
+    return typeof localStorage !== 'undefined' && localStorage.getItem(BUSY_MODE_STORAGE_KEY) === 'followUp'
+      ? 'followUp'
+      : 'steer';
+  } catch {
+    return 'steer';
+  }
+}
 
 function normalizeQueue(raw?: Partial<QueueState> | null): QueueState {
   if (!raw) return EMPTY_QUEUE;
@@ -135,6 +146,7 @@ export function useCopilot() {
     fastMode: false,
     autoCompaction: true,
     autoRetry: true,
+    busyMode: readStoredBusyMode(),
   });
   const [notice, setNotice] = useState<{ level: string; text: string; isQuota?: boolean } | null>(null);
   const [uiPrompt, setUiPrompt] = useState<UiPrompt | null>(null);
@@ -144,7 +156,7 @@ export function useCopilot() {
   const [stats, setStats] = useState<SessionStats | null>(null);
   const [askPrompt, setAskPrompt] = useState<AskPrompt | null>(null);
   const [queue, setQueue] = useState<QueueState>(EMPTY_QUEUE);
-  const [busyMode, setBusyMode] = useState<'steer' | 'followUp'>('steer');
+  const [busyMode, setBusyModeState] = useState<'steer' | 'followUp'>(readStoredBusyMode);
   const [turnStartedAt, setTurnStartedAt] = useState<number | null>(null);
 
   const activeModel = models.find((m) => m.id === activeModelId) || models[0] || null;
@@ -413,7 +425,15 @@ export function useCopilot() {
 
     if (cmdRes.ok && cmdRes.data?.commands) setSlashCommands(cmdRes.data.commands);
     if (wdRes.ok && wdRes.data) setWorkDirState(wdRes.data);
-    if (setRes.ok && setRes.data) setEngineSettings(setRes.data);
+    if (setRes.ok && setRes.data) {
+      setEngineSettings(setRes.data);
+      if (setRes.data.busyMode === 'steer' || setRes.data.busyMode === 'followUp') {
+        setBusyModeState(setRes.data.busyMode);
+        try {
+          localStorage.setItem(BUSY_MODE_STORAGE_KEY, setRes.data.busyMode);
+        } catch {}
+      }
+    }
 
     if (provRes.ok && provRes.data) {
       setProviders(provRes.data);
@@ -1197,8 +1217,14 @@ export function useCopilot() {
         if (queued.ok) {
           setQueue((prev) => ({
             ...prev,
-            steering: modeToUse === 'steer' ? [...prev.steering, fullPrompt] : prev.steering,
-            followUp: modeToUse === 'followUp' ? [...prev.followUp, fullPrompt] : prev.followUp,
+            steering:
+              modeToUse === 'steer' && prev.steering[prev.steering.length - 1] !== fullPrompt
+                ? [...prev.steering, fullPrompt]
+                : prev.steering,
+            followUp:
+              modeToUse === 'followUp' && prev.followUp[prev.followUp.length - 1] !== fullPrompt
+                ? [...prev.followUp, fullPrompt]
+                : prev.followUp,
           }));
           return true;
         }
@@ -1454,6 +1480,21 @@ export function useCopilot() {
       setNotice(null);
     }
     return !!res.ok;
+  }, []);
+
+  const setBusyMode = useCallback(async (mode: 'steer' | 'followUp') => {
+    setBusyModeState(mode);
+    setEngineSettings((prev) => ({ ...prev, busyMode: mode }));
+    try {
+      localStorage.setItem(BUSY_MODE_STORAGE_KEY, mode);
+    } catch {}
+    const res = await requestJson<EngineSettings>('/api/v1/copilot/settings', {
+      method: 'POST',
+      body: JSON.stringify({ key: 'busy_mode', value: mode }),
+    });
+    if (res.ok && res.data) {
+      setEngineSettings(res.data);
+    }
   }, []);
 
   const setEngineSetting = useCallback(

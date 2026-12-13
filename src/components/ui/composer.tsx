@@ -392,30 +392,34 @@ function Composer({
           />
           {running && (
             <Button
+              variant="destructive"
               size="icon"
               aria-label={stopLabel}
               title={stopLabel}
               onClick={onStop}
-              className="shrink-0 rounded-md bg-destructive/15 text-destructive transition-colors hover:bg-destructive/25 cursor-pointer"
+              className="shrink-0 rounded-md cursor-pointer"
             >
               <Square className="size-3 fill-current" />
             </Button>
           )}
-          <Button
-            size="icon"
-            aria-label={sendLabel}
-            title={sendLabel}
-            disabled={!ready}
-            onClick={submit}
-            className={cn(
-              "shrink-0 rounded-md bg-transparent transition-colors hover:bg-accent",
-              ready
-                ? "text-foreground"
-                : "text-muted-foreground/50 hover:bg-transparent disabled:opacity-100"
-            )}
-          >
-            <ArrowUp className="size-4" />
-          </Button>
+          {(!running || ready) && (
+            <Button
+              variant="ghost"
+              size="icon"
+              aria-label={sendLabel}
+              title={sendLabel}
+              disabled={!ready}
+              onClick={submit}
+              className={cn(
+                "shrink-0 rounded-md transition-colors",
+                ready
+                  ? "text-foreground hover:bg-accent cursor-pointer"
+                  : "text-muted-foreground/50 hover:bg-transparent disabled:opacity-100"
+              )}
+            >
+              <ArrowUp className="size-4" />
+            </Button>
+          )}
         </div>
       </div>
     </div>
@@ -426,7 +430,7 @@ function ComposerFooter({ className, ...props }: React.ComponentProps<"div">) {
   return (
     <div
       data-slot="composer-footer"
-      className={cn("mt-1 flex items-center gap-1 pr-[9px] pl-2.5 [&>[data-slot=composer-footer-end]]:ml-auto", className)}
+      className={cn("mt-1 flex flex-wrap items-center gap-1.5 pr-[9px] pl-2.5 [&>[data-slot=composer-footer-end]]:ml-auto", className)}
       {...props}
     />
   )

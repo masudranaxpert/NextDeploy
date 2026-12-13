@@ -155,13 +155,14 @@ func (m *Manager) DeliverQueuedNow(ctx context.Context) (omprpc.AbortAndDeliverQ
 
 // EngineSettings are the persisted omp toggles exposed in the UI.
 type EngineSettings struct {
-	FastMode       bool `json:"fastMode"`
-	AutoCompaction bool `json:"autoCompaction"`
-	AutoRetry      bool `json:"autoRetry"`
+	FastMode       bool   `json:"fastMode"`
+	AutoCompaction bool   `json:"autoCompaction"`
+	AutoRetry      bool   `json:"autoRetry"`
+	BusyMode       string `json:"busyMode"`
 }
 
 func (m *Manager) GetEngineSettings(ctx context.Context) EngineSettings {
-	s := EngineSettings{AutoCompaction: true, AutoRetry: true}
+	s := EngineSettings{AutoCompaction: true, AutoRetry: true, BusyMode: "steer"}
 	if m.DB != nil {
 		if v := m.DB.GetSetting(ctx, "ai_fast_mode"); v != "" {
 			s.FastMode = v == "1"
@@ -172,8 +173,22 @@ func (m *Manager) GetEngineSettings(ctx context.Context) EngineSettings {
 		if v := m.DB.GetSetting(ctx, "ai_auto_retry"); v != "" {
 			s.AutoRetry = v == "1"
 		}
+		if v := m.DB.GetSetting(ctx, "ai_busy_mode"); v == "followUp" {
+			s.BusyMode = "followUp"
+		}
 	}
 	return s
+}
+
+// SetBusyMode persists the preferred queue mode ("steer" or "followUp") when sending while busy.
+func (m *Manager) SetBusyMode(ctx context.Context, mode string) error {
+	if mode != "steer" && mode != "followUp" {
+		return fmt.Errorf("busyMode must be steer or followUp")
+	}
+	if m.DB != nil {
+		return m.DB.SetSetting(ctx, "ai_busy_mode", mode)
+	}
+	return nil
 }
 
 // SetEngineSetting toggles one of fast_mode, auto_compaction, auto_retry.
