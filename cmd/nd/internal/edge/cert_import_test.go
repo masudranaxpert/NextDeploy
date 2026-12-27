@@ -110,9 +110,10 @@ func TestImportCaddyCertsAndManualExpiryFallback(t *testing.T) {
 		t.Fatalf("expected renew.example.com manual cert (15d left) to fall back to ACME")
 	}
 
-	// RenderPanel mixes manual cert for app.example.com and ACME for renew.example.com.
-	// Without a trusted root pool, the self-signed renew.example.com cert must NOT be
-	// kept as a renewal fallback (only chain-trusted certs stay live during renewal).
+	// RenderPanel mixes manual cert for app.example.com and renewal handover for renew.example.com.
+	// Even without a trusted root pool (e.g. leaf-only import, CF Origin CA, or stale CA bundle),
+	// renew.example.com MUST keep serving its key-matched static cert while running `acme` in the
+	// background so the site never drops to an empty $acme_cert_* store (C1/C2).
 	eng := NewAngieEngine(NewAngieEnginePaths(root), nil)
 	eng.SetManualCertClock(func() time.Time { return now }, DefaultManualCertRenewWindow)
 
@@ -138,8 +139,12 @@ func TestImportCaddyCertsAndManualExpiryFallback(t *testing.T) {
 	if !strings.Contains(conf, wantManual) {
 		t.Fatalf("expected manual ssl_certificate directive %q in:\n%s", wantManual, conf)
 	}
-	if !strings.Contains(conf, "acme ") || !strings.Contains(conf, "server_name renew.example.com;") {
-		t.Fatalf("expected untrusted near-expiry renew.example.com to fall back to acme in:\n%s", conf)
+	wantRenew := "ssl_certificate " + filepath.ToSlash(filepath.Join(targetCertsDir, "renew.example.com.crt")) + ";"
+	if !strings.Contains(conf, "acme ") || !strings.Contains(conf, "server_name renew.example.com;") || !strings.Contains(conf, wantRenew) {
+		t.Fatalf("expected near-expiry renew.example.com to keep static cert alongside acme in:\n%s", conf)
+	}
+	if strings.Contains(conf, "$acme_cert_") {
+		t.Fatalf("must NOT render $acme_cert_* when ACME store is empty:\n%s", conf)
 	}
 
 	// Build a trusted root pool matching the test certs so we can verify the

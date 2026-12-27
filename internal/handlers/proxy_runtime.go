@@ -25,8 +25,9 @@ type proxyRuntime struct {
 	drivers map[string]proxy.Driver
 	syncer  *proxy.Syncer
 	// newDriverFn and buildStateFn are test hooks.
-	newDriverFn  func(name string) (proxy.Driver, error)
-	buildStateFn proxy.BuildStateFunc
+	newDriverFn       func(name string) (proxy.Driver, error)
+	buildStateFn      proxy.BuildStateFunc
+	pendingLeafReload bool
 }
 
 func normalizeProxyEngine(s string) string {
@@ -172,8 +173,10 @@ func (p *Panel) buildProxyState(ctx context.Context) (*proxy.State, error) {
 		return fn(ctx)
 	}
 	st, err := pstate.LoadAndBuild(ctx, p.DB, p.proxyLoadOptions())
-	if err == nil {
-		p.ensureInternalCerts(st)
+	if err == nil && p.ensureInternalCerts(st) > 0 {
+		p.proxyRT.mu.Lock()
+		p.proxyRT.pendingLeafReload = true
+		p.proxyRT.mu.Unlock()
 	}
 	return st, err
 }
@@ -303,9 +306,33 @@ func (p *Panel) ProxySyncNow(ctx context.Context, reason proxy.Reason, force boo
 		return proxy.ApplyResult{Driver: p.ProxyEngine(), Message: "label-driven engine"}, nil
 	}
 	if force {
+		p.proxyRT.mu.Lock()
+		p.proxyRT.pendingLeafReload = false
+		p.proxyRT.mu.Unlock()
 		return s.ForceSyncNow(ctx, reason)
 	}
-	return s.SyncNow(ctx, reason)
+	p.proxyRT.mu.Lock()
+	leafRenewed := p.proxyRT.pendingLeafReload
+	p.proxyRT.pendingLeafReload = false
+	p.proxyRT.mu.Unlock()
+	if leafRenewed {
+		return s.ForceSyncNow(ctx, reason)
+	}
+	res, err := s.SyncNow(ctx, reason)
+	if err == nil && !res.Reloaded {
+		p.proxyRT.mu.Lock()
+		renewedDuringSync := p.proxyRT.pendingLeafReload
+		p.proxyRT.pendingLeafReload = false
+		p.proxyRT.mu.Unlock()
+		if renewedDuringSync {
+			return s.ForceSyncNow(ctx, proxy.Reason{Kind: "internal_cert_renewal"})
+		}
+	} else if err == nil && res.Reloaded {
+		p.proxyRT.mu.Lock()
+		p.proxyRT.pendingLeafReload = false
+		p.proxyRT.mu.Unlock()
+	}
+	return res, err
 }
 
 // setProxyEngine switches the in-memory runtime to engine (the setting is persisted by the caller).

@@ -7,9 +7,9 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"strings"
 	"time"
 
+	"panel/internal/proxy"
 	"panel/internal/proxy/pki"
 )
 
@@ -61,19 +61,16 @@ func alignPKIWithCaddyRoot(ctx context.Context, caDir, sitesDir string) {
 		log.Printf("proxy: internal PKI: %v", err)
 		return
 	}
-	if err := os.WriteFile(filepath.Join(caDir, pki.CAKeyFilename), key, pki.PrivateKeyMode); err != nil {
+	if err := proxy.WriteFileAtomic(filepath.Join(caDir, pki.CAKeyFilename), key, pki.PrivateKeyMode); err != nil {
 		log.Printf("proxy: internal PKI: write CA key: %v", err)
 		return
 	}
-	if err := os.WriteFile(caCrt, crt, pki.CertMode); err != nil {
+	if err := proxy.WriteFileAtomic(caCrt, crt, pki.CertMode); err != nil {
 		log.Printf("proxy: internal PKI: write CA cert: %v", err)
 		return
 	}
-	entries, _ := os.ReadDir(sitesDir)
-	for _, e := range entries {
-		if n := e.Name(); strings.HasSuffix(n, ".crt") || strings.HasSuffix(n, ".key") {
-			_ = os.Remove(filepath.Join(sitesDir, n))
-		}
-	}
+	// Do not delete existing leaves up front: validExistingLeaf rejects leaves signed
+	// by a different CA and re-issues them cleanly during EnsureSiteCert.
+	_ = sitesDir
 	log.Printf("proxy: internal PKI now uses the Caddy local root CA (trusted by Shield edges)")
 }

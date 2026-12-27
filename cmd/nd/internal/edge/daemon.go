@@ -50,14 +50,17 @@ type Daemon struct {
 	probe      *CertProbe
 	reconciler *Reconciler
 
-	mu          sync.Mutex
-	panelStates map[string]*PanelState
-	claims      *ClaimsStore
-	meta        *ApplyMeta
-	clients     map[string]*PanelClient
-	startedAt   time.Time
-	lastCaddyOK bool
-	lastCaddyEr string
+	mu            sync.Mutex
+	panelStates   map[string]*PanelState
+	claims        *ClaimsStore
+	meta          *ApplyMeta
+	clients       map[string]*PanelClient
+	runCtx        context.Context
+	pollerCancels map[string]context.CancelFunc
+	pollerWG      sync.WaitGroup
+	startedAt     time.Time
+	lastCaddyOK   bool
+	lastCaddyEr   string
 
 	reconcileCh chan bool // value = force
 	statusCh    chan struct{}
@@ -163,8 +166,9 @@ func NewDaemon(opts DaemonOptions) (*Daemon, *FileLock, error) {
 		panelStates: panelStates,
 		claims:      claims,
 		meta:        meta,
-		clients:     make(map[string]*PanelClient, len(cfg.Panels)),
-		startedAt:   now,
+		clients:       make(map[string]*PanelClient, len(cfg.Panels)),
+		pollerCancels: make(map[string]context.CancelFunc),
+		startedAt:     now,
 		lastCaddyOK: true,
 		reconcileCh: make(chan bool, 16),
 		statusCh:    make(chan struct{}, 8),
@@ -231,9 +235,44 @@ func (d *Daemon) ReloadConfig() error {
 	}
 	d.panelStates = newStates
 	d.rebuildClientsLocked()
+	d.syncPollersLocked()
 	d.mu.Unlock()
 	d.TriggerSync(false)
 	return nil
+}
+
+func (d *Daemon) syncPollersLocked() {
+	if d.runCtx == nil || d.runCtx.Err() != nil {
+		return
+	}
+	if d.pollerCancels == nil {
+		d.pollerCancels = make(map[string]context.CancelFunc)
+	}
+	active := make(map[string]PanelConfig, len(d.cfg.Panels))
+	for _, p := range d.cfg.Panels {
+		active[p.PanelID] = p
+	}
+	// Stop pollers for removed panels.
+	for id, cancel := range d.pollerCancels {
+		if _, ok := active[id]; !ok {
+			cancel()
+			delete(d.pollerCancels, id)
+		}
+	}
+	// Spawn pollers for newly added panels (fixes runtime add-panel via SIGHUP).
+	for id, panel := range active {
+		if _, exists := d.pollerCancels[id]; exists {
+			continue
+		}
+		pctx, cancel := context.WithCancel(d.runCtx)
+		d.pollerCancels[id] = cancel
+		p := panel
+		d.pollerWG.Add(1)
+		go func() {
+			defer d.pollerWG.Done()
+			d.runPanelPoller(pctx, p)
+		}()
+	}
 }
 
 // Run starts all daemon loops and blocks until ctx is canceled.
@@ -263,19 +302,15 @@ func (d *Daemon) Run(ctx context.Context) error {
 		d.mu.Unlock()
 	}
 
-	// Independent goroutine per panel (§3.2, E-API-15).
+	// Independent goroutine per panel (§3.2, E-API-15), kept in sync across
+	// SIGHUP reloads and panel releases.
 	d.mu.Lock()
-	panels := append([]PanelConfig(nil), d.cfg.Panels...)
+	d.runCtx = ctx
+	d.syncPollersLocked()
 	d.mu.Unlock()
 
-	for _, p := range panels {
-		panel := p
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			d.runPanelPoller(ctx, panel)
-		}()
-	}
+	// Trigger an immediate reconcile at startup so upgrades apply fixes right away (H9).
+	d.TriggerSync(false)
 
 	// Single debounced reconciler goroutine.
 	wg.Add(1)
@@ -314,6 +349,13 @@ func (d *Daemon) Run(ctx context.Context) error {
 	}()
 
 	<-ctx.Done()
+	d.mu.Lock()
+	for id, cancel := range d.pollerCancels {
+		cancel()
+		delete(d.pollerCancels, id)
+	}
+	d.mu.Unlock()
+	d.pollerWG.Wait()
 	wg.Wait()
 	return nil
 }
@@ -334,21 +376,23 @@ func (d *Daemon) runPanelPoller(ctx context.Context, panel PanelConfig) {
 
 			out := PollPanelOnce(ctx, client, &pollCopy, shieldHost, false, time.Now().UTC())
 			d.mu.Lock()
-			st.LastSyncAttemptAt = pollCopy.LastSyncAttemptAt
-			st.LastSyncOKAt = pollCopy.LastSyncOKAt
-			st.SyncState = pollCopy.SyncState
-			st.LastError = pollCopy.LastError
-			st.Consecutive410Count = pollCopy.Consecutive410Count
-			st.First410At = pollCopy.First410At
-			st.PendingSnapshot = pollCopy.PendingSnapshot
-			st.PendingETag = pollCopy.PendingETag
-			st.PendingCount = pollCopy.PendingCount
-			st.PendingFirstSeen = pollCopy.PendingFirstSeen
-			st.LastGood = pollCopy.LastGood
-			st.LastGoodETag = pollCopy.LastGoodETag
-			_ = SavePanelState(d.opts.Paths.StateFile(panel.PanelID), st)
-			if out.SnapshotUpdated {
-				d.rebuildClientsLocked()
+			if d.panelStates[panel.PanelID] == st {
+				st.LastSyncAttemptAt = pollCopy.LastSyncAttemptAt
+				st.LastSyncOKAt = pollCopy.LastSyncOKAt
+				st.SyncState = pollCopy.SyncState
+				st.LastError = pollCopy.LastError
+				st.Consecutive410Count = pollCopy.Consecutive410Count
+				st.First410At = pollCopy.First410At
+				st.PendingSnapshot = pollCopy.PendingSnapshot
+				st.PendingETag = pollCopy.PendingETag
+				st.PendingCount = pollCopy.PendingCount
+				st.PendingFirstSeen = pollCopy.PendingFirstSeen
+				st.LastGood = pollCopy.LastGood
+				st.LastGoodETag = pollCopy.LastGoodETag
+				_ = SavePanelState(d.opts.Paths.StateFile(panel.PanelID), st)
+				if out.SnapshotUpdated {
+					d.rebuildClientsLocked()
+				}
 			}
 			syncState := st.SyncState
 			d.mu.Unlock()
@@ -387,6 +431,10 @@ func (d *Daemon) handlePanelReleased(panelID string) {
 	defer d.mu.Unlock()
 	d.claims.ReleasePanelClaims(panelID)
 	d.cfg.RemovePanel(panelID)
+	if cancel, ok := d.pollerCancels[panelID]; ok {
+		cancel()
+		delete(d.pollerCancels, panelID)
+	}
 	delete(d.panelStates, panelID)
 	delete(d.clients, panelID)
 	_ = SaveConfig(d.opts.Paths.ConfigFile, d.cfg)
@@ -548,55 +596,111 @@ func (d *Daemon) runProbeLoop(ctx context.Context) {
 }
 
 func (d *Daemon) probeHosts(ctx context.Context, includeActive bool) {
-	if d.probe == nil {
+	if d.probe == nil || ctx.Err() != nil {
 		return
 	}
 	now := time.Now().UTC()
-	d.mu.Lock()
-	panels := append([]PanelConfig(nil), d.cfg.Panels...)
-	d.mu.Unlock()
 
-	var updated bool
-	for _, p := range panels {
-		d.mu.Lock()
+	type probeTarget struct {
+		panelID     string
+		stPtr       *PanelState
+		host        string
+		hasDrift    bool
+		driftDetail string
+		caMissing   bool
+	}
+
+	// Phase 1: snapshot live targets under lock so TLS dials & log scans never block d.mu.
+	d.mu.Lock()
+	var targets []probeTarget
+	for _, p := range d.cfg.Panels {
 		st := d.panelStates[p.PanelID]
 		if st == nil {
-			d.mu.Unlock()
 			continue
 		}
-		var targets []string
 		caMissing := st.LastGood != nil && st.LastGood.Origin.CAStatus == CAStatusMissing
 		for h, hs := range st.HostStates {
 			switch hs.State {
 			case StateIssuing, StateCertError:
-				targets = append(targets, h)
+				targets = append(targets, probeTarget{panelID: p.PanelID, stPtr: st, host: h, caMissing: caMissing})
 			case StateActive, StateDNSDrift:
 				if includeActive {
-					targets = append(targets, h)
+					hasDrift := hs.State == StateDNSDrift
+					driftDetail := ""
+					if hasDrift {
+						driftDetail = hs.Detail
+					}
+					targets = append(targets, probeTarget{panelID: p.PanelID, stPtr: st, host: h, hasDrift: hasDrift, driftDetail: driftDetail, caMissing: caMissing})
 				}
+			}
+		}
+	}
+	probe := d.probe
+	d.mu.Unlock()
+
+	if len(targets) == 0 {
+		return
+	}
+
+	// Phase 2: probe each target unlocked using a scratch PanelState copy, skipping cancelled ctx.
+	type probeOutcome struct {
+		target      probeTarget
+		hs          HostStatus
+		firstIssued time.Time
+		clearFirst  bool
+	}
+	results := make([]probeOutcome, 0, len(targets))
+	for _, t := range targets {
+		if ctx.Err() != nil {
+			return
+		}
+		scratch := NewPanelState(t.panelID, "")
+		d.mu.Lock()
+		if cur := d.panelStates[t.panelID]; cur == t.stPtr {
+			if first, ok := cur.HostFirstIssuing[t.host]; ok {
+				scratch.HostFirstIssuing[t.host] = first
 			}
 		}
 		d.mu.Unlock()
 
-		for _, h := range targets {
-			d.mu.Lock()
-			prev := st.HostStates[h]
-			hasDrift := prev.State == StateDNSDrift
-			driftDetail := ""
-			if hasDrift {
-				driftDetail = prev.Detail
-			}
-			d.probe.UpdateHostStatusFromProbe(ctx, st, h, hasDrift, driftDetail, caMissing, now)
-			d.mu.Unlock()
+		hs := probe.UpdateHostStatusFromProbe(ctx, scratch, t.host, t.hasDrift, t.driftDetail, t.caMissing, now)
+		if ctx.Err() != nil {
+			return
 		}
-		if len(targets) > 0 {
-			updated = true
-			d.mu.Lock()
-			_ = SavePanelState(d.opts.Paths.StateFile(p.PanelID), st)
-			d.mu.Unlock()
-		}
+		first, stillIssuing := scratch.HostFirstIssuing[t.host]
+		results = append(results, probeOutcome{
+			target:      t,
+			hs:          hs,
+			firstIssued: first,
+			clearFirst:  !stillIssuing,
+		})
 	}
-	if updated {
+
+	// Phase 3: write back only results for panels & hosts that still exist.
+	touchedPanels := make(map[string]*PanelState)
+	d.mu.Lock()
+	for _, r := range results {
+		cur := d.panelStates[r.target.panelID]
+		if cur == nil || cur != r.target.stPtr {
+			continue
+		}
+		if _, exists := cur.HostStates[r.target.host]; !exists {
+			continue
+		}
+		cur.HostStates[r.target.host] = r.hs
+		if r.clearFirst {
+			delete(cur.HostFirstIssuing, r.target.host)
+		} else {
+			cur.HostFirstIssuing[r.target.host] = r.firstIssued
+		}
+		touchedPanels[r.target.panelID] = cur
+	}
+	for id, st := range touchedPanels {
+		_ = SavePanelState(d.opts.Paths.StateFile(id), st)
+	}
+	d.mu.Unlock()
+
+	if len(touchedPanels) > 0 {
 		select {
 		case d.statusCh <- struct{}{}:
 		default:

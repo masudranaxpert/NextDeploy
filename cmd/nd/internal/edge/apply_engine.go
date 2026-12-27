@@ -57,10 +57,14 @@ func (a *Applier) applyForEngine(ctx context.Context, in ApplyInput, meta *Apply
 	ep := a.engine.Paths()
 	desiredHash := DesiredHash(in)
 
-	if !in.Force && meta.ConsecutiveFailures >= 2 && meta.FailedDesiredHash == desiredHash {
-		return res, fmt.Errorf("apply paused after %d consecutive failures for unchanged desired state: %s", meta.ConsecutiveFailures, meta.LastApplyError)
-	}
-	if !in.Force && meta.NextRetryAt != nil && now.Before(*meta.NextRetryAt) && meta.FailedDesiredHash == desiredHash {
+	mergedPanels := mergeApplyPanels(in)
+	desiredFiles := mergeEngineConfigMaps(in.GlobalFiles, in.CommonFiles)
+	curCertsHash := ComputeCertFilesHash(extractManualCertPaths(mergedPanels))
+	failureKey := desiredHash + ":" + curCertsHash
+
+	// Replace permanent pause with capped NextRetryAt backoff, and include cert
+	// contents in failureKey so fixing a broken cert unblocks apply immediately (H3).
+	if !in.Force && meta.NextRetryAt != nil && now.Before(*meta.NextRetryAt) && meta.FailedDesiredHash == failureKey {
 		return res, fmt.Errorf("apply backoff active until %s: %s", meta.NextRetryAt.Format(time.RFC3339), meta.LastApplyError)
 	}
 
@@ -72,10 +76,10 @@ func (a *Applier) applyForEngine(ctx context.Context, in ApplyInput, meta *Apply
 		return res, err
 	}
 
-	mergedPanels := mergeApplyPanels(in)
-	desiredFiles := mergeEngineConfigMaps(in.GlobalFiles, in.CommonFiles)
-	curCertsHash := ComputeCertFilesHash(extractManualCertPaths(mergedPanels))
-	drifted, identical := a.compareEngineGeneration(ep, desiredFiles, mergedPanels)
+	// Exclude previously-isolated panels whose content is unchanged so idle ticks
+	// do not reload Angie every 10m and burn Let's Encrypt rate limits (H1).
+	comparePanels := filterOutUnchangedIsolatedPanels(mergedPanels, meta.IsolatedPanelHashes)
+	drifted, identical := a.compareEngineGeneration(ep, desiredFiles, comparePanels)
 	res.DriftedFiles = drifted
 	if identical && (meta.ManualCertsHash == "" || meta.ManualCertsHash == curCertsHash) && !in.Force {
 		if meta.ManualCertsHash == "" && curCertsHash != "" {
@@ -88,7 +92,16 @@ func (a *Applier) applyForEngine(ctx context.Context, in ApplyInput, meta *Apply
 		res.DriftedFiles = append(res.DriftedFiles, "manual-tls-certs")
 	}
 
-	activePanels := mergedPanels
+	activePanels := comparePanels
+	if in.Force {
+		activePanels = mergedPanels
+	}
+	isolatedHashes := make(map[string]string)
+	for _, p := range mergedPanels {
+		if prevHash, ok := meta.IsolatedPanelHashes[p.PanelID]; ok && !in.Force && panelArtifactHash(p) == prevHash {
+			isolatedHashes[p.PanelID] = prevHash
+		}
+	}
 
 	var nextGen int
 	var panelDir, originDir string
@@ -102,7 +115,7 @@ func (a *Applier) applyForEngine(ctx context.Context, in ApplyInput, meta *Apply
 		if err := a.stageEngineGeneration(ep, panelDir, originDir, group, activePanels); err != nil {
 			_ = os.RemoveAll(panelDir)
 			_ = os.RemoveAll(originDir)
-			a.recordFailure(meta, desiredHash, err, now)
+			a.recordFailure(meta, failureKey, err, now)
 			return res, err
 		}
 
@@ -111,7 +124,7 @@ func (a *Applier) applyForEngine(ctx context.Context, in ApplyInput, meta *Apply
 			cleanupVal()
 			_ = os.RemoveAll(panelDir)
 			_ = os.RemoveAll(originDir)
-			a.recordFailure(meta, desiredHash, err, now)
+			a.recordFailure(meta, failureKey, err, now)
 			return res, err
 		}
 
@@ -124,18 +137,19 @@ func (a *Applier) applyForEngine(ctx context.Context, in ApplyInput, meta *Apply
 		_ = os.RemoveAll(panelDir)
 		_ = os.RemoveAll(originDir)
 
-		offenderIdx := findOffenderIndex(activePanels)
+		offenderIdx := findOffenderIndexFromError(activePanels, valErr.Error(), ep.PanelExt)
 		if len(activePanels) > 1 && offenderIdx >= 0 {
 			offender := activePanels[offenderIdx]
 			if res.IsolatedPanels == nil {
 				res.IsolatedPanels = make(map[string]string)
 			}
 			res.IsolatedPanels[offender.PanelID] = valErr.Error()
+			isolatedHashes[offender.PanelID] = panelArtifactHash(offender)
 			activePanels = append(activePanels[:offenderIdx], activePanels[offenderIdx+1:]...)
 			continue
 		}
 
-		a.recordFailure(meta, desiredHash, valErr, now)
+		a.recordFailure(meta, failureKey, valErr, now)
 		return res, valErr
 	}
 
@@ -146,7 +160,7 @@ func (a *Applier) applyForEngine(ctx context.Context, in ApplyInput, meta *Apply
 			restoreFilesSnapshot(prevFiles)
 			_ = os.RemoveAll(panelDir)
 			_ = os.RemoveAll(originDir)
-			a.recordFailure(meta, desiredHash, err, now)
+			a.recordFailure(meta, failureKey, err, now)
 			return res, err
 		}
 		a.applyGroup(path, group, false)
@@ -159,7 +173,7 @@ func (a *Applier) applyForEngine(ctx context.Context, in ApplyInput, meta *Apply
 		restoreFilesSnapshot(prevFiles)
 		_ = os.RemoveAll(panelDir)
 		_ = os.RemoveAll(originDir)
-		a.recordFailure(meta, desiredHash, err, now)
+		a.recordFailure(meta, failureKey, err, now)
 		return res, err
 	}
 	a.applyGroup(ep.OriginsLink, group, false)
@@ -173,7 +187,7 @@ func (a *Applier) applyForEngine(ctx context.Context, in ApplyInput, meta *Apply
 		restoreFilesSnapshot(prevFiles)
 		_ = os.RemoveAll(panelDir)
 		_ = os.RemoveAll(originDir)
-		a.recordFailure(meta, desiredHash, err, now)
+		a.recordFailure(meta, failureKey, err, now)
 		return res, err
 	}
 	a.applyGroup(ep.PanelsLink, group, false)
@@ -196,7 +210,7 @@ func (a *Applier) applyForEngine(ctx context.Context, in ApplyInput, meta *Apply
 		}
 		_ = os.RemoveAll(panelDir)
 		_ = os.RemoveAll(originDir)
-		a.recordFailure(meta, desiredHash, reloadErr, now)
+		a.recordFailure(meta, failureKey, reloadErr, now)
 		return res, reloadErr
 	}
 
@@ -209,6 +223,11 @@ func (a *Applier) applyForEngine(ctx context.Context, in ApplyInput, meta *Apply
 	meta.FailedDesiredHash = ""
 	meta.NextRetryAt = nil
 	meta.ManualCertsHash = curCertsHash
+	if len(isolatedHashes) > 0 {
+		meta.IsolatedPanelHashes = isolatedHashes
+	} else {
+		meta.IsolatedPanelHashes = nil
+	}
 
 	pruneEngineGenerations(ep, nextGen)
 

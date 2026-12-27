@@ -128,6 +128,10 @@ func NewFerronEngine(paths EnginePaths, runner Runner) *FerronEngine {
 	return NewFerronEngineWithConfig(paths, nil, runner)
 }
 
+// DefaultFerronRenewWindow is a shorter renewal window for Ferron until
+// concurrent static-cert + background ACME issuance is verified on Ferron 3 (H8).
+const DefaultFerronRenewWindow = 7 * 24 * time.Hour
+
 // NewFerronEngineWithConfig constructs a FerronEngine using cfg for ACME email.
 func NewFerronEngineWithConfig(paths EnginePaths, cfg *Config, runner Runner) *FerronEngine {
 	ep := fillFerronPathDefaults(paths)
@@ -149,7 +153,7 @@ func NewFerronEngineWithConfig(paths EnginePaths, cfg *Config, runner Runner) *F
 		acmeEmail:         acmeEmail,
 		runner:            runner,
 		nowFn:             func() time.Time { return time.Now().UTC() },
-		manualRenewWindow: DefaultManualCertRenewWindow,
+		manualRenewWindow: DefaultFerronRenewWindow,
 	}
 }
 

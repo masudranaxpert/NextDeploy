@@ -72,6 +72,11 @@ type Panel struct {
 
 	edgeRateMu              sync.Mutex
 	edgeRateMap             map[string]*edgeRateWindow
+	originCACacheMu         sync.Mutex
+	originCACachePEM        string
+	originCACacheSHA        string
+	originCACacheAt         time.Time
+	originCACacheOK         bool
 	rootComposeMu           sync.Mutex
 	rootApplyMu             sync.Mutex
 	bgWg                    sync.WaitGroup

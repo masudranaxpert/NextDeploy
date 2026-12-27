@@ -61,14 +61,15 @@ func TestAlignPKIWithCaddyRoot(t *testing.T) {
 	if string(got) != string(rootCrt) {
 		t.Fatal("CA was not replaced by the Caddy root")
 	}
-	if left, _ := filepath.Glob(filepath.Join(sitesDir, "*.crt")); len(left) != 0 {
-		t.Fatalf("old leaves must be removed, left %v", left)
-	}
-
+	// Existing leaves are NOT deleted up front (avoids a missing-cert gap during align);
+	// EnsureSiteCert detects the CA mismatch and re-issues the leaf under the Caddy root.
 	mgr, _ := pki.NewManager(caDir, sitesDir)
 	paths, err := mgr.EnsureSiteCert("php_a", []string{"a.example.com"}, time.Time{})
 	if err != nil {
 		t.Fatal(err)
+	}
+	if !paths.Renewed {
+		t.Fatal("expected old leaf from previous CA to be re-issued")
 	}
 	leafPEM, _ := os.ReadFile(paths.CertPath)
 	block, _ := pem.Decode(leafPEM)

@@ -404,10 +404,7 @@ func (a *Applier) Apply(ctx context.Context, in ApplyInput, meta *ApplyMeta, now
 
 	desiredHash := DesiredHash(in)
 
-	// Check §5.5 #5 failure backoff unless desired state changed or Force is set.
-	if !in.Force && meta.ConsecutiveFailures >= 2 && meta.FailedDesiredHash == desiredHash {
-		return res, fmt.Errorf("apply paused after %d consecutive failures for unchanged desired state: %s", meta.ConsecutiveFailures, meta.LastApplyError)
-	}
+	// Replace permanent pause with capped NextRetryAt backoff (H3).
 	if !in.Force && meta.NextRetryAt != nil && now.Before(*meta.NextRetryAt) && meta.FailedDesiredHash == desiredHash {
 		return res, fmt.Errorf("apply backoff active until %s: %s", meta.NextRetryAt.Format(time.RFC3339), meta.LastApplyError)
 	}
@@ -940,6 +937,49 @@ func (a *Applier) recordFailure(meta *ApplyMeta, desiredHash string, err error, 
 	}
 	next := now.UTC().Add(backoff)
 	meta.NextRetryAt = &next
+}
+
+func panelArtifactHash(p PanelRenderArtifact) string {
+	h := sha256.New()
+	h.Write(p.CaddyBytes)
+	h.Write([]byte{0})
+	h.Write(p.PEMBytes)
+	return hex.EncodeToString(h.Sum(nil))
+}
+
+func filterOutUnchangedIsolatedPanels(panels []PanelRenderArtifact, isolatedHashes map[string]string) []PanelRenderArtifact {
+	if len(isolatedHashes) == 0 {
+		return panels
+	}
+	out := make([]PanelRenderArtifact, 0, len(panels))
+	for _, p := range panels {
+		if prevHash, ok := isolatedHashes[p.PanelID]; ok && panelArtifactHash(p) == prevHash {
+			continue
+		}
+		out = append(out, p)
+	}
+	return out
+}
+
+// findOffenderIndexFromError prefers identifying the broken panel directly from
+// the validator error output (e.g. "<panelID>.conf:42") before falling back to
+// findOffenderIndex (H2).
+func findOffenderIndexFromError(panels []PanelRenderArtifact, errMsg, ext string) int {
+	if strings.TrimSpace(errMsg) != "" {
+		if ext == "" {
+			ext = ".conf"
+		}
+		for i, p := range panels {
+			if p.PanelID == ManualPanelID {
+				continue
+			}
+			needle := p.PanelID + ext
+			if strings.Contains(errMsg, needle) {
+				return i
+			}
+		}
+	}
+	return findOffenderIndex(panels)
 }
 
 func findOffenderIndex(panels []PanelRenderArtifact) int {

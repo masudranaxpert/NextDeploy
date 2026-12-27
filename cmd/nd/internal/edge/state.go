@@ -117,10 +117,11 @@ type ApplyMeta struct {
 	LastApplyError      string      `json:"last_apply_error,omitempty"`
 	LastReloadDuration  int64       `json:"last_reload_ms,omitempty"`
 	ConsecutiveFailures int         `json:"consecutive_failures,omitempty"`
-	FailedDesiredHash   string      `json:"failed_desired_hash,omitempty"`
-	NextRetryAt         *time.Time  `json:"next_retry_at,omitempty"`
-	ShieldAdmissions    []time.Time `json:"shield_admissions,omitempty"`
-	ManualCertsHash     string      `json:"manual_certs_hash,omitempty"`
+	FailedDesiredHash   string            `json:"failed_desired_hash,omitempty"`
+	NextRetryAt         *time.Time        `json:"next_retry_at,omitempty"`
+	ShieldAdmissions    []time.Time       `json:"shield_admissions,omitempty"`
+	ManualCertsHash     string            `json:"manual_certs_hash,omitempty"`
+	IsolatedPanelHashes map[string]string `json:"isolated_panel_hashes,omitempty"`
 }
 
 // LoadApplyMeta loads ApplyMeta or returns a zero ApplyMeta if missing/corrupt.

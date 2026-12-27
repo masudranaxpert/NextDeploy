@@ -218,42 +218,149 @@ func LoadUsableManualCert(certsDir, host string, now time.Time, renewWindow time
 	return certPath, keyPath, parsed, true
 }
 
-// LoadFallbackManualCert returns a non-expired, chain-trusted manual certificate
+// LoadFallbackManualCert returns a key-matched, hostname-valid manual certificate
 // for host so Angie can keep serving it during the renewal window while issuing a
-// replacement ACME certificate in the background. Unlike LoadUsableManualCert, it
-// verifies the certificate chain against rootCAs (or system roots if nil) so
-// internal/staging/self-signed certs are never kept as renewal fallbacks.
+// replacement ACME certificate in the background. Trust is used to rank candidates
+// (returned as trusted), never to hard-reject a valid leaf-only, Cloudflare Origin
+// CA, or expired cert when the replacement ACME store is not yet ready.
 func LoadFallbackManualCert(certsDir, host string, now time.Time, rootCAs *x509.CertPool) (certPath, keyPath string, leaf *x509.Certificate, ok bool) {
+	certPath, keyPath, leaf, _, ok = LoadBestManualCert(certsDir, host, now, rootCAs)
+	return certPath, keyPath, leaf, ok
+}
+
+// LoadBestManualCert finds the best key-matched, hostname-covering manual cert
+// in certsDir for host without rejecting on chain trust or expiry (C1/C2).
+// Ranking: trusted+valid (latest expiry) > untrusted+valid (latest expiry) >
+// expired (latest expiry). Never returns an empty pair if any key-matched cert
+// covering host exists on disk.
+func LoadBestManualCert(certsDir, host string, now time.Time, rootCAs *x509.CertPool) (certPath, keyPath string, leaf *x509.Certificate, trusted, ok bool) {
 	if strings.TrimSpace(certsDir) == "" {
-		return "", "", nil, false
+		return "", "", nil, false, false
 	}
 	normHost, verr := NormalizeAndValidateHost(host, "")
 	if verr != nil {
-		return "", "", nil, false
+		return "", "", nil, false, false
 	}
 	if now.IsZero() {
 		now = time.Now().UTC()
 	}
 
-	certPath = filepath.Join(certsDir, normHost+".crt")
-	keyPath = filepath.Join(certsDir, normHost+".key")
+	type candidate struct {
+		certPath string
+		keyPath  string
+		leaf     *x509.Certificate
+		valid    bool
+		trusted  bool
+	}
+	better := func(a, b candidate) bool {
+		if a.valid != b.valid {
+			return a.valid
+		}
+		if a.trusted != b.trusted {
+			return a.trusted
+		}
+		return a.leaf.NotAfter.After(b.leaf.NotAfter)
+	}
+	inspect := func(cp, kp string) (candidate, bool) {
+		certPEM, err := os.ReadFile(cp)
+		if err != nil {
+			return candidate{}, false
+		}
+		keyPEM, err := os.ReadFile(kp)
+		if err != nil {
+			return candidate{}, false
+		}
+		parsed, err := parseKeyPairIgnoreExpiry(certPEM, keyPEM)
+		if err != nil {
+			return candidate{}, false
+		}
+		if parsed.VerifyHostname(normHost) != nil {
+			return candidate{}, false
+		}
+		valid := !now.Before(parsed.NotBefore) && now.Before(parsed.NotAfter)
+		tr := valid && verifyCertChainForHost(certPEM, parsed, normHost, now, rootCAs)
+		return candidate{
+			certPath: cp,
+			keyPath:  kp,
+			leaf:     parsed,
+			valid:    valid,
+			trusted:  tr,
+		}, true
+	}
 
-	certPEM, err := os.ReadFile(certPath)
-	if err != nil {
-		return "", "", nil, false
+	var best candidate
+	var haveBest bool
+
+	// Fast path: <certsDir>/<host>.{crt,key}.
+	if c, found := inspect(filepath.Join(certsDir, normHost+".crt"), filepath.Join(certsDir, normHost+".key")); found {
+		best = c
+		haveBest = true
+		if c.valid && c.trusted {
+			return c.certPath, c.keyPath, c.leaf, true, true
+		}
 	}
-	keyPEM, err := os.ReadFile(keyPath)
-	if err != nil {
-		return "", "", nil, false
+
+	// Fallback scan for multi-SAN certs stored under another filename in certsDir.
+	entries, err := os.ReadDir(certsDir)
+	if err == nil {
+		for _, e := range entries {
+			if e.IsDir() || !strings.HasSuffix(strings.ToLower(e.Name()), ".crt") {
+				continue
+			}
+			stem := strings.TrimSuffix(e.Name(), filepath.Ext(e.Name()))
+			if strings.EqualFold(stem, normHost) {
+				continue
+			}
+			c, found := inspect(filepath.Join(certsDir, e.Name()), filepath.Join(certsDir, stem+".key"))
+			if !found {
+				continue
+			}
+			if !haveBest || better(c, best) {
+				best = c
+				haveBest = true
+			}
+		}
 	}
-	parsed, err := parseAndVerifyKeyPair(certPEM, keyPEM, now)
-	if err != nil {
-		return "", "", nil, false
+
+	if !haveBest {
+		return "", "", nil, false, false
 	}
-	if !verifyCertChainForHost(certPEM, parsed, normHost, now, rootCAs) {
-		return "", "", nil, false
+	return best.certPath, best.keyPath, best.leaf, best.trusted, true
+}
+
+func parseKeyPairIgnoreExpiry(certPEM, keyPEM []byte) (*x509.Certificate, error) {
+	if _, err := tls.X509KeyPair(certPEM, keyPEM); err != nil {
+		return nil, err
 	}
-	return certPath, keyPath, parsed, true
+	rest := certPEM
+	for len(rest) > 0 {
+		block, next := pem.Decode(rest)
+		rest = next
+		if block == nil {
+			break
+		}
+		if block.Type != "CERTIFICATE" {
+			continue
+		}
+		return x509.ParseCertificate(block.Bytes)
+	}
+	return nil, errors.New("missing CERTIFICATE PEM block")
+}
+
+// FindReadyAngieACMEStore checks candidateClientIDs in order (e.g. primary ID
+// followed by legacy "<id>_0") and returns the first Angie http_acme store dir
+// whose certificate.pem + private.key is valid, non-expired, and covers all hosts.
+func FindReadyAngieACMEStore(certsDir string, candidateClientIDs []string, hosts []string, now time.Time, rootCAs *x509.CertPool) (string, bool) {
+	for _, cid := range candidateClientIDs {
+		id := strings.TrimSpace(cid)
+		if id == "" {
+			continue
+		}
+		if IsAngieACMECertReady(certsDir, id, hosts, now, rootCAs) {
+			return id, true
+		}
+	}
+	return "", false
 }
 
 // IsAngieACMECertReady reports whether Angie's http_acme store contains a valid,

@@ -213,11 +213,48 @@ func (p *Panel) EdgeShieldHeartbeat(c *fiber.Ctx) error {
 	return c.JSON(fiber.Map{"ok": true, "status": "connected", "node": node.Name})
 }
 
+const (
+	originCACacheTTL       = 60 * time.Second
+	originCACacheStaleMax  = 10 * time.Minute
+)
+
 // ReadOriginCaddyRootCA reads the Origin Caddy local root CA PEM, its sha256 hex digest, and "ok"|"missing".
+// Results are cached for 60s to avoid spawning docker exec on every shield poll, and on transient
+// read failures the last-good CA is reused for up to 10m so brief proxy restarts cannot flip
+// ca_status to "missing" and downgrade edge TLS verification.
 func (p *Panel) ReadOriginCaddyRootCA(ctx context.Context) (pem string, sha256Hex string, status string) {
 	if p.originCAFn != nil {
 		return p.originCAFn(ctx)
 	}
+	return p.cachedOriginCA(ctx, time.Now(), p.readOriginCaddyRootCAUncached)
+}
+
+func (p *Panel) cachedOriginCA(ctx context.Context, now time.Time, fetch func(context.Context) (string, string, string)) (pem string, sha256Hex string, status string) {
+	p.originCACacheMu.Lock()
+	if p.originCACacheOK && now.Sub(p.originCACacheAt) < originCACacheTTL {
+		pem, sha256Hex = p.originCACachePEM, p.originCACacheSHA
+		p.originCACacheMu.Unlock()
+		return pem, sha256Hex, "ok"
+	}
+	p.originCACacheMu.Unlock()
+
+	pem, sha256Hex, status = fetch(ctx)
+	p.originCACacheMu.Lock()
+	defer p.originCACacheMu.Unlock()
+	if status == "ok" && pem != "" {
+		p.originCACachePEM = pem
+		p.originCACacheSHA = sha256Hex
+		p.originCACacheAt = now
+		p.originCACacheOK = true
+		return pem, sha256Hex, "ok"
+	}
+	if p.originCACacheOK && now.Sub(p.originCACacheAt) < originCACacheStaleMax {
+		return p.originCACachePEM, p.originCACacheSHA, "ok"
+	}
+	return "", "", "missing"
+}
+
+func (p *Panel) readOriginCaddyRootCAUncached(ctx context.Context) (pem string, sha256Hex string, status string) {
 	format := func(raw string) (string, string, string) {
 		trimmed := strings.TrimSpace(raw) + "\n"
 		sum := sha256.Sum256([]byte(trimmed))

@@ -48,7 +48,7 @@ func (e *FerronEngine) RenderManual(entries []ManualDomainEntry, opts ManualRend
 	cacheDir := filepath.ToSlash(certsDir)
 	renewWindow := e.manualRenewWindow
 	if renewWindow <= 0 {
-		renewWindow = DefaultManualCertRenewWindow
+		renewWindow = DefaultFerronRenewWindow
 	}
 
 	anyTrusted := false
@@ -71,7 +71,15 @@ func (e *FerronEngine) RenderManual(entries []ManualDomainEntry, opts ManualRend
 
 		if hasRedir {
 			activeHostCount++
-			writeFerronManualRedirect(&b, eEntry, redirFrom, redirTo, acmeEmail, cacheDir)
+			redirCert, redirKey := filepath.ToSlash(eEntry.CertFile), filepath.ToSlash(eEntry.KeyFile)
+			if eEntry.TLS == ManualTLSAuto {
+				if cp, kp, _, ok := LoadUsableManualCert(manualCertsDir, redirFrom, now, renewWindow); ok {
+					redirCert, redirKey = filepath.ToSlash(cp), filepath.ToSlash(kp)
+				} else {
+					redirCert, redirKey = "", ""
+				}
+			}
+			writeFerronManualRedirect(&b, eEntry, redirFrom, redirTo, acmeEmail, cacheDir, redirCert, redirKey)
 			b.WriteByte('\n')
 		}
 
@@ -104,7 +112,7 @@ func (e *FerronEngine) RenderManual(entries []ManualDomainEntry, opts ManualRend
 	}, nil
 }
 
-func writeFerronManualRedirect(b *strings.Builder, e ManualDomainEntry, fromHost, toHost, acmeEmail, cacheDir string) {
+func writeFerronManualRedirect(b *strings.Builder, e ManualDomainEntry, fromHost, toHost, acmeEmail, cacheDir, certPath, keyPath string) {
 	if e.TLS == ManualTLSNone {
 		fmt.Fprintf(b, "http %s:80 {\n", fromHost)
 		b.WriteString("    status 308 {\n")
@@ -114,7 +122,7 @@ func writeFerronManualRedirect(b *strings.Builder, e ManualDomainEntry, fromHost
 	}
 
 	b.WriteString(fromHost + " {\n")
-	writeFerronManualTLSBlock(b, e.TLS, acmeEmail, cacheDir, filepath.ToSlash(e.CertFile), filepath.ToSlash(e.KeyFile))
+	writeFerronManualTLSBlock(b, e.TLS, acmeEmail, cacheDir, certPath, keyPath)
 	b.WriteString("    status 308 {\n")
 	fmt.Fprintf(b, "        location \"https://%s{{request.uri}}\"\n", toHost)
 	b.WriteString("    }\n}\n")

@@ -116,7 +116,9 @@ func (e *AngieEngine) RenderManual(entries []ManualDomainEntry, opts ManualRende
 		case ManualTLSManual:
 			writeAngieManualTLSGroup(&b, eEntry, zoneBase, serveHosts, upName, trustCF, systemCA, acmeEmail, accountKeyPath, filepath.ToSlash(eEntry.CertFile), filepath.ToSlash(eEntry.KeyFile), "", false)
 		default: // ManualTLSAuto
-			groups := partitionAngieRouteTLSGroupsForHandover(manualCertsDir, certsDir, zoneBase, serveHosts, now, renewWindow, e.manualCertRoots)
+			// Check legacy "<zoneBase>_0" ACME store so pre-v2.9.13 multi-group manual domains
+			// keep their valid issued certificate on upgrade (H7).
+			groups := partitionAngieRouteTLSGroupsWithLegacy(manualCertsDir, certsDir, zoneBase, []string{zoneBase + "_0"}, serveHosts, now, renewWindow, e.manualCertRoots)
 			for idx, grp := range groups {
 				gid := zoneBase
 				if idx > 0 {
