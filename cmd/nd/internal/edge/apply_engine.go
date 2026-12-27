@@ -74,11 +74,18 @@ func (a *Applier) applyForEngine(ctx context.Context, in ApplyInput, meta *Apply
 
 	mergedPanels := mergeApplyPanels(in)
 	desiredFiles := mergeEngineConfigMaps(in.GlobalFiles, in.CommonFiles)
+	curCertsHash := ComputeCertFilesHash(extractManualCertPaths(mergedPanels))
 	drifted, identical := a.compareEngineGeneration(ep, desiredFiles, mergedPanels)
 	res.DriftedFiles = drifted
-	if identical && !in.Force {
+	if identical && (meta.ManualCertsHash == "" || meta.ManualCertsHash == curCertsHash) && !in.Force {
+		if meta.ManualCertsHash == "" && curCertsHash != "" {
+			meta.ManualCertsHash = curCertsHash
+		}
 		res.NoOp = true
 		return res, nil
+	}
+	if identical && meta.ManualCertsHash != curCertsHash {
+		res.DriftedFiles = append(res.DriftedFiles, "manual-tls-certs")
 	}
 
 	activePanels := mergedPanels
@@ -201,6 +208,7 @@ func (a *Applier) applyForEngine(ctx context.Context, in ApplyInput, meta *Apply
 	meta.ConsecutiveFailures = 0
 	meta.FailedDesiredHash = ""
 	meta.NextRetryAt = nil
+	meta.ManualCertsHash = curCertsHash
 
 	pruneEngineGenerations(ep, nextGen)
 
@@ -219,6 +227,38 @@ func mergeEngineConfigMaps(maps ...map[string]string) map[string]string {
 		}
 	}
 	return out
+}
+
+func extractManualCertPaths(panels []PanelRenderArtifact) []string {
+	var paths []string
+	for _, p := range panels {
+		for _, line := range strings.Split(string(p.CaddyBytes), "\n") {
+			t := strings.TrimSpace(line)
+			switch {
+			case strings.HasPrefix(t, "ssl_certificate "):
+				val := strings.TrimSpace(strings.TrimSuffix(strings.TrimPrefix(t, "ssl_certificate "), ";"))
+				if val != "" && !strings.HasPrefix(val, "$") {
+					paths = append(paths, val)
+				}
+			case strings.HasPrefix(t, "ssl_certificate_key "):
+				val := strings.TrimSpace(strings.TrimSuffix(strings.TrimPrefix(t, "ssl_certificate_key "), ";"))
+				if val != "" && !strings.HasPrefix(val, "$") {
+					paths = append(paths, val)
+				}
+			case strings.HasPrefix(t, "cert "):
+				val := strings.Trim(strings.TrimSpace(strings.TrimPrefix(t, "cert ")), `"`)
+				if val != "" {
+					paths = append(paths, val)
+				}
+			case strings.HasPrefix(t, "key "):
+				val := strings.Trim(strings.TrimSpace(strings.TrimPrefix(t, "key ")), `"`)
+				if val != "" {
+					paths = append(paths, val)
+				}
+			}
+		}
+	}
+	return paths
 }
 
 type engineTemplateProvider interface {

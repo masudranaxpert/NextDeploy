@@ -1,8 +1,10 @@
 package edge
 
 import (
+	"crypto/sha256"
 	"crypto/tls"
 	"crypto/x509"
+	"encoding/hex"
 	"encoding/pem"
 	"errors"
 	"fmt"
@@ -214,6 +216,170 @@ func LoadUsableManualCert(certsDir, host string, now time.Time, renewWindow time
 		return "", "", nil, false
 	}
 	return certPath, keyPath, parsed, true
+}
+
+// LoadFallbackManualCert returns a non-expired, chain-trusted manual certificate
+// for host so Angie can keep serving it during the renewal window while issuing a
+// replacement ACME certificate in the background. Unlike LoadUsableManualCert, it
+// verifies the certificate chain against rootCAs (or system roots if nil) so
+// internal/staging/self-signed certs are never kept as renewal fallbacks.
+func LoadFallbackManualCert(certsDir, host string, now time.Time, rootCAs *x509.CertPool) (certPath, keyPath string, leaf *x509.Certificate, ok bool) {
+	if strings.TrimSpace(certsDir) == "" {
+		return "", "", nil, false
+	}
+	normHost, verr := NormalizeAndValidateHost(host, "")
+	if verr != nil {
+		return "", "", nil, false
+	}
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
+
+	certPath = filepath.Join(certsDir, normHost+".crt")
+	keyPath = filepath.Join(certsDir, normHost+".key")
+
+	certPEM, err := os.ReadFile(certPath)
+	if err != nil {
+		return "", "", nil, false
+	}
+	keyPEM, err := os.ReadFile(keyPath)
+	if err != nil {
+		return "", "", nil, false
+	}
+	parsed, err := parseAndVerifyKeyPair(certPEM, keyPEM, now)
+	if err != nil {
+		return "", "", nil, false
+	}
+	if !verifyCertChainForHost(certPEM, parsed, normHost, now, rootCAs) {
+		return "", "", nil, false
+	}
+	return certPath, keyPath, parsed, true
+}
+
+// IsAngieACMECertReady reports whether Angie's http_acme store contains a valid,
+// non-expired, key-matched certificate at <certsDir>/<lowercase zoneID>/certificate.pem
+// that covers every host in hosts. It rejects 0-byte placeholders and never matches
+// certificates stored under another client's directory.
+func IsAngieACMECertReady(certsDir, zoneID string, hosts []string, now time.Time, rootCAs *x509.CertPool) bool {
+	if strings.TrimSpace(certsDir) == "" || strings.TrimSpace(zoneID) == "" || len(hosts) == 0 {
+		return false
+	}
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
+
+	dir := filepath.Join(certsDir, strings.ToLower(strings.TrimSpace(zoneID)))
+	certPEM, err := os.ReadFile(filepath.Join(dir, "certificate.pem"))
+	if err != nil || len(certPEM) == 0 {
+		return false
+	}
+	keyPEM, err := os.ReadFile(filepath.Join(dir, "private.key"))
+	if err != nil || len(keyPEM) == 0 {
+		return false
+	}
+	leaf, err := parseAndVerifyKeyPair(certPEM, keyPEM, now)
+	if err != nil {
+		return false
+	}
+	for _, host := range hosts {
+		normHost, verr := NormalizeAndValidateHost(host, "")
+		if verr != nil {
+			return false
+		}
+		if leaf.VerifyHostname(normHost) != nil {
+			return false
+		}
+	}
+	if rootCAs != nil {
+		if !verifyCertChainForHost(certPEM, leaf, hosts[0], now, rootCAs) {
+			return false
+		}
+	}
+	return true
+}
+
+func verifyCertChainForHost(certPEM []byte, leaf *x509.Certificate, host string, now time.Time, rootCAs *x509.CertPool) bool {
+	if leaf == nil {
+		return false
+	}
+	if host != "" && leaf.VerifyHostname(host) != nil {
+		return false
+	}
+	roots := rootCAs
+	if roots == nil {
+		var err error
+		roots, err = x509.SystemCertPool()
+		if err != nil || roots == nil {
+			return false
+		}
+	}
+	intermediates := x509.NewCertPool()
+	rest := certPEM
+	first := true
+	for len(rest) > 0 {
+		block, next := pem.Decode(rest)
+		rest = next
+		if block == nil {
+			break
+		}
+		if block.Type != "CERTIFICATE" {
+			continue
+		}
+		if first {
+			first = false
+			continue
+		}
+		if c, err := x509.ParseCertificate(block.Bytes); err == nil {
+			intermediates.AddCert(c)
+		}
+	}
+	_, err := leaf.Verify(x509.VerifyOptions{
+		DNSName:       host,
+		Roots:         roots,
+		Intermediates: intermediates,
+		CurrentTime:   now,
+	})
+	return err == nil
+}
+
+// ComputeCertFilesHash returns a deterministic SHA-256 hex digest covering the
+// contents of the referenced certificate/key files so in-place replacements at
+// the same path invalidate the applier's no-op check and trigger a proxy reload.
+func ComputeCertFilesHash(paths []string) string {
+	if len(paths) == 0 {
+		return ""
+	}
+	seen := make(map[string]struct{}, len(paths))
+	uniq := make([]string, 0, len(paths))
+	for _, raw := range paths {
+		p := strings.TrimSpace(raw)
+		if p == "" {
+			continue
+		}
+		if _, ok := seen[p]; ok {
+			continue
+		}
+		seen[p] = struct{}{}
+		uniq = append(uniq, p)
+	}
+	if len(uniq) == 0 {
+		return ""
+	}
+	sort.Strings(uniq)
+	h := sha256.New()
+	for _, p := range uniq {
+		h.Write([]byte(p))
+		h.Write([]byte{0})
+		data, err := os.ReadFile(p)
+		if err != nil {
+			h.Write([]byte("MISSING"))
+		} else {
+			sum := sha256.Sum256(data)
+			h.Write(sum[:])
+		}
+		h.Write([]byte{0})
+	}
+	return hex.EncodeToString(h.Sum(nil))
 }
 
 func parseAndVerifyKeyPair(certPEM, keyPEM []byte, now time.Time) (*x509.Certificate, error) {

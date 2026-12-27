@@ -202,13 +202,13 @@ server {
 	return 308 https://shop.example.com$request_uri;
 }
 
-acme_client nd_951623a26f8b_0 https://acme-v02.api.letsencrypt.org/directory email=ops@example.com account_key=/var/lib/angie/acme/nd_account.key;
+acme_client nd_951623a26f8b https://acme-v02.api.letsencrypt.org/directory email=ops@example.com account_key=/var/lib/angie/acme/nd_account.key;
 
 server {
 	listen 80;
 	listen [::]:80;
 	server_name shop.example.com;
-	status_zone nd_951623a26f8b_0_http;
+	status_zone nd_951623a26f8b_http;
 	return 308 https://$host$request_uri;
 }
 
@@ -219,11 +219,11 @@ server {
 	listen [::]:443 quic;
 	http2 on;
 	server_name shop.example.com;
-	status_zone nd_951623a26f8b_0;
+	status_zone nd_951623a26f8b;
 
-	acme nd_951623a26f8b_0;
-	ssl_certificate $acme_cert_nd_951623a26f8b_0;
-	ssl_certificate_key $acme_cert_key_nd_951623a26f8b_0;
+	acme nd_951623a26f8b;
+	ssl_certificate $acme_cert_nd_951623a26f8b;
+	ssl_certificate_key $acme_cert_key_nd_951623a26f8b;
 
 	client_max_body_size 104857600;
 
@@ -256,7 +256,7 @@ server {
 	listen 80;
 	listen [::]:80;
 	server_name reused.example.com;
-	status_zone nd_951623a26f8b_1_http;
+	status_zone nd_951623a26f8b_m1_http;
 	return 308 https://$host$request_uri;
 }
 
@@ -267,7 +267,7 @@ server {
 	listen [::]:443 quic;
 	http2 on;
 	server_name reused.example.com;
-	status_zone nd_951623a26f8b_1;
+	status_zone nd_951623a26f8b_m1;
 
 	ssl_certificate /etc/edge/manual-certs/reused.example.com.crt;
 	ssl_certificate_key /etc/edge/manual-certs/reused.example.com.key;

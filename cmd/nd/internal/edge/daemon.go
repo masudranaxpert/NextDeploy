@@ -12,12 +12,13 @@ import (
 )
 
 const (
-	defaultDebounceDelay    = 3 * time.Second
-	defaultMinApplyInterval = 5 * time.Second
-	defaultStatusInterval   = 60 * time.Second
-	defaultPendingProbeInt  = 2 * time.Minute
-	defaultActiveProbeInt   = 6 * time.Hour
-	defaultCFRefreshInt     = 24 * time.Hour
+	defaultDebounceDelay        = 3 * time.Second
+	defaultMinApplyInterval     = 5 * time.Second
+	defaultStatusInterval       = 60 * time.Second
+	defaultPendingProbeInt      = 2 * time.Minute
+	defaultActiveProbeInt       = 6 * time.Hour
+	defaultPeriodicReconcileInt = 10 * time.Minute
+	defaultCFRefreshInt         = 24 * time.Hour
 )
 
 // DaemonOptions configures a running nd-edge daemon instance.
@@ -144,6 +145,9 @@ func NewDaemon(opts DaemonOptions) (*Daemon, *FileLock, error) {
 	if probe == nil {
 		probe = NewCertProbe(ep.CertsDir, opts.Systemd)
 		probe.ManualCertsDir = ep.ManualCertsDir
+		if eng.Name() == EngineAngie {
+			probe.AngieErrorLogPath = DefaultAngieErrorLog
+		}
 	}
 	reconciler := NewReconcilerWithEngine(opts.Paths, eng, dnsGate, applier, probe, opts.Systemd, cfIPs)
 
@@ -209,6 +213,9 @@ func (d *Daemon) ReloadConfig() error {
 			if d.opts.CertProbe == nil {
 				d.probe = NewCertProbe(newEng.Paths().CertsDir, d.opts.Systemd)
 				d.probe.ManualCertsDir = newEng.Paths().ManualCertsDir
+				if newEng.Name() == EngineAngie {
+					d.probe.AngieErrorLogPath = DefaultAngieErrorLog
+				}
 			}
 			d.reconciler = NewReconcilerWithEngine(d.opts.Paths, newEng, d.dnsGate, d.applier, d.probe, d.opts.Systemd, d.cfIPs)
 		}
@@ -296,6 +303,14 @@ func (d *Daemon) Run(ctx context.Context) error {
 	go func() {
 		defer wg.Done()
 		d.runCFIPsLoop(ctx)
+	}()
+
+	// Periodic reconcile loop (10m) so background ACME completions and
+	// manual cert replacements are picked up without waiting for route edits.
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		d.runPeriodicReconcileLoop(ctx)
 	}()
 
 	<-ctx.Done()
@@ -414,6 +429,9 @@ func (d *Daemon) runReconcilerLoop(ctx context.Context) {
 			if out.SlowReloadWarn {
 				d.opts.Logger.Printf("warning: caddy reload took %s (>10s)", out.ReloadDuration)
 			}
+			// Probe hosts immediately after apply so broken TLS is surfaced right away
+			// rather than staying falsely active until the 6h active probe cycle.
+			d.probeHosts(ctx, true)
 			select {
 			case d.statusCh <- struct{}{}:
 			default:
@@ -600,6 +618,20 @@ func (d *Daemon) runCFIPsLoop(ctx context.Context) {
 			} else {
 				d.TriggerSync(false)
 			}
+		}
+	}
+}
+
+func (d *Daemon) runPeriodicReconcileLoop(ctx context.Context) {
+	ticker := time.NewTicker(defaultPeriodicReconcileInt)
+	defer ticker.Stop()
+
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			d.TriggerSync(false)
 		}
 	}
 }

@@ -121,6 +121,7 @@ type AngieEngine struct {
 	runner            Runner
 	nowFn             func() time.Time
 	manualRenewWindow time.Duration
+	manualCertRoots   *x509.CertPool
 }
 
 // NewAngieEngine constructs an AngieEngine with default ACME email empty.
@@ -160,6 +161,13 @@ func (e *AngieEngine) SetManualCertClock(nowFn func() time.Time, renewWindow tim
 		e.nowFn = nowFn
 	}
 	e.manualRenewWindow = renewWindow
+}
+
+// SetManualCertRoots overrides the X.509 root pool used when checking whether
+// a near-expiry manual certificate is trusted enough to keep serving while
+// Angie issues a replacement ACME certificate (intended for unit tests).
+func (e *AngieEngine) SetManualCertRoots(roots *x509.CertPool) {
+	e.manualCertRoots = roots
 }
 
 // Name returns EngineAngie ("angie").
@@ -402,10 +410,12 @@ server {
 }
 
 type angieTLSGroup struct {
-	hosts      []string
-	manualCert string
-	manualKey  string
-	leaf       *x509.Certificate
+	hosts          []string
+	manualCert     string
+	manualKey      string
+	leaf           *x509.Certificate
+	acmeClientID   string
+	emitACMEClient bool
 }
 
 // RenderPanel deterministically renders /etc/angie/nd-edge/panels/<panelID>.conf.
@@ -509,7 +519,7 @@ func (e *AngieEngine) RenderPanel(in RenderPanelInput) (string, error) {
 			b.WriteByte('\n')
 		}
 		baseID := angieRouteIdent(in.PanelID, r.ID)
-		groups := partitionAngieRouteTLSGroups(e.paths.ManualCertsDir, r.Hosts, now, e.manualRenewWindow)
+		groups := partitionAngieRouteTLSGroupsForHandover(e.paths.ManualCertsDir, e.paths.CertsDir, baseID, r.Hosts, now, e.manualRenewWindow, e.manualCertRoots)
 
 		for gIdx, grp := range groups {
 			if gIdx > 0 {
@@ -523,6 +533,8 @@ func (e *AngieEngine) RenderPanel(in RenderPanelInput) (string, error) {
 				route:          r,
 				hosts:          grp.hosts,
 				zoneID:         zoneID,
+				acmeClientID:   grp.acmeClientID,
+				emitACMEClient: grp.emitACMEClient,
 				acmeEmail:      e.acmeEmail,
 				accountKeyPath: accountKeyPath,
 				manualCertPath: grp.manualCert,
@@ -575,10 +587,107 @@ func partitionAngieRouteTLSGroups(manualCertsDir string, hosts []string, now tim
 	return out
 }
 
+func partitionAngieRouteTLSGroupsForHandover(manualCertsDir, acmeCertsDir, acmeClientID string, hosts []string, now time.Time, renewWindow time.Duration, rootCAs *x509.CertPool) []angieTLSGroup {
+	var freshManual []angieTLSGroup
+	var renewingManual []angieTLSGroup
+	var acmeOnlyHosts []string
+	var acmeTargetHosts []string
+
+	appendSANGroup := func(groups []angieTLSGroup, host, certPath, keyPath string, leaf *x509.Certificate) []angieTLSGroup {
+		for i := range groups {
+			if groups[i].leaf != nil && groups[i].leaf.VerifyHostname(host) == nil {
+				groups[i].hosts = append(groups[i].hosts, host)
+				return groups
+			}
+		}
+		return append(groups, angieTLSGroup{
+			hosts:      []string{host},
+			manualCert: filepath.ToSlash(certPath),
+			manualKey:  filepath.ToSlash(keyPath),
+			leaf:       leaf,
+		})
+	}
+
+	for _, host := range hosts {
+		// Check already-loaded fresh manual SAN cert first.
+		matchedFresh := false
+		for i := range freshManual {
+			if freshManual[i].leaf != nil && freshManual[i].leaf.VerifyHostname(host) == nil {
+				freshManual[i].hosts = append(freshManual[i].hosts, host)
+				matchedFresh = true
+				break
+			}
+		}
+		if matchedFresh {
+			continue
+		}
+		if certPath, keyPath, leaf, ok := LoadUsableManualCert(manualCertsDir, host, now, renewWindow); ok {
+			freshManual = appendSANGroup(freshManual, host, certPath, keyPath, leaf)
+			continue
+		}
+
+		// Within renewal window (or missing). Every such host participates in the route's ACME client.
+		acmeTargetHosts = append(acmeTargetHosts, host)
+
+		// If the certificate is already valid in Angie's ACME store later we'll collapse
+		// all acmeTargetHosts into a single acmeOnly group; for now record any trusted
+		// non-expired fallback cert so we never drop a working cert before ACME succeeds.
+		matchedRenew := false
+		for i := range renewingManual {
+			if renewingManual[i].leaf != nil && renewingManual[i].leaf.VerifyHostname(host) == nil {
+				renewingManual[i].hosts = append(renewingManual[i].hosts, host)
+				matchedRenew = true
+				break
+			}
+		}
+		if matchedRenew {
+			continue
+		}
+		if certPath, keyPath, leaf, ok := LoadFallbackManualCert(manualCertsDir, host, now, rootCAs); ok {
+			renewingManual = appendSANGroup(renewingManual, host, certPath, keyPath, leaf)
+			continue
+		}
+		acmeOnlyHosts = append(acmeOnlyHosts, host)
+	}
+
+	out := make([]angieTLSGroup, 0, len(freshManual)+len(renewingManual)+1)
+	if len(acmeTargetHosts) > 0 && IsAngieACMECertReady(acmeCertsDir, acmeClientID, acmeTargetHosts, now, rootCAs) {
+		out = append(out, angieTLSGroup{
+			hosts:          acmeTargetHosts,
+			acmeClientID:   acmeClientID,
+			emitACMEClient: true,
+		})
+		out = append(out, freshManual...)
+		return out
+	}
+
+	emittedClient := false
+	if len(acmeOnlyHosts) > 0 {
+		out = append(out, angieTLSGroup{
+			hosts:          acmeOnlyHosts,
+			acmeClientID:   acmeClientID,
+			emitACMEClient: true,
+		})
+		emittedClient = true
+	}
+	for _, g := range renewingManual {
+		g.acmeClientID = acmeClientID
+		if !emittedClient {
+			g.emitACMEClient = true
+			emittedClient = true
+		}
+		out = append(out, g)
+	}
+	out = append(out, freshManual...)
+	return out
+}
+
 type angieSiteRenderParams struct {
 	route          EdgeRoute
 	hosts          []string
 	zoneID         string
+	acmeClientID   string
+	emitACMEClient bool
 	acmeEmail      string
 	accountKeyPath string
 	manualCertPath string
@@ -591,9 +700,14 @@ type angieSiteRenderParams struct {
 func writeAngieSiteBlock(b *strings.Builder, p angieSiteRenderParams) {
 	serverNames := strings.Join(p.hosts, " ")
 	isManual := p.manualCertPath != "" && p.manualKeyPath != ""
+	clientID := p.acmeClientID
+	if clientID == "" && !isManual {
+		clientID = p.zoneID
+	}
+	emitClient := p.emitACMEClient || (!isManual && p.acmeClientID == "")
 
-	if !isManual {
-		fmt.Fprintf(b, "acme_client %s %s", p.zoneID, DefaultACMEDirectoryURL)
+	if clientID != "" && emitClient {
+		fmt.Fprintf(b, "acme_client %s %s", clientID, DefaultACMEDirectoryURL)
 		if p.acmeEmail != "" {
 			fmt.Fprintf(b, " email=%s", p.acmeEmail)
 		}
@@ -618,12 +732,17 @@ func writeAngieSiteBlock(b *strings.Builder, p angieSiteRenderParams) {
 	b.WriteString("\tstatus_zone " + p.zoneID + ";\n\n")
 
 	if isManual {
+		if clientID != "" {
+			// Angie http_acme collects server_name identifiers from this server block
+			// and issues in the background without touching the live static certificate.
+			b.WriteString("\tacme " + clientID + ";\n")
+		}
 		b.WriteString("\tssl_certificate " + p.manualCertPath + ";\n")
 		b.WriteString("\tssl_certificate_key " + p.manualKeyPath + ";\n\n")
 	} else {
-		b.WriteString("\tacme " + p.zoneID + ";\n")
-		b.WriteString("\tssl_certificate $acme_cert_" + p.zoneID + ";\n")
-		b.WriteString("\tssl_certificate_key $acme_cert_key_" + p.zoneID + ";\n\n")
+		b.WriteString("\tacme " + clientID + ";\n")
+		b.WriteString("\tssl_certificate $acme_cert_" + clientID + ";\n")
+		b.WriteString("\tssl_certificate_key $acme_cert_key_" + clientID + ";\n\n")
 	}
 
 	b.WriteString("\tadd_header Alt-Svc 'h3=\":443\"; ma=86400' always;\n")

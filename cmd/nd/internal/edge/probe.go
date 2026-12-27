@@ -17,20 +17,23 @@ import (
 )
 
 const (
-	certIssuingTimeout    = 15 * time.Minute
-	certRenewWarnWindow   = 14 * 24 * time.Hour
-	defaultTLSProbeTarget = "127.0.0.1:443"
+	certIssuingTimeout     = 15 * time.Minute
+	certRenewWarnWindow    = 14 * 24 * time.Hour
+	defaultTLSProbeTarget  = "127.0.0.1:443"
+	DefaultAngieErrorLog   = "/var/log/angie/error.log"
+	angieErrorLogTailBytes = 256 * 1024
 )
 
 // CertProbe verifies locally served TLS certificates via 127.0.0.1:443 SNI
-// and inspects Caddy's journald logs when issuance stalls > 15m (§3.7).
+// and inspects proxy logs when issuance stalls > 15m (§3.7).
 type CertProbe struct {
-	TargetAddr     string
-	RootCAs        *x509.CertPool
-	Systemd        SystemdRunner
-	DialTimout     time.Duration
-	CertsDir       string
-	ManualCertsDir string
+	TargetAddr        string
+	RootCAs           *x509.CertPool
+	Systemd           SystemdRunner
+	DialTimout        time.Duration
+	CertsDir          string
+	ManualCertsDir    string
+	AngieErrorLogPath string
 }
 
 // NewCertProbe builds a CertProbe using system root CAs by default.
@@ -268,14 +271,113 @@ func certFileValidForHost(path, host string, now time.Time) bool {
 }
 
 func (p *CertProbe) classifyCertErrorFromJournal(ctx context.Context, host string) string {
+	if p.AngieErrorLogPath != "" {
+		if raw, err := readFileTail(p.AngieErrorLogPath, angieErrorLogTailBytes); err == nil && len(raw) > 0 {
+			if detail := ClassifyAngieErrorLog(raw, host); detail != "" {
+				return detail
+			}
+		}
+	}
 	if p.Systemd == nil {
 		return ""
 	}
-	raw, err := p.Systemd.JournalCaddyErrors(ctx, "-60min")
+	// Use 180m lookback so Angie/ACME 2-hour retry intervals are not missed.
+	raw, err := p.Systemd.JournalCaddyErrors(ctx, "-180min")
 	if err != nil || len(raw) == 0 {
 		return ""
 	}
 	return ClassifyJournalEntries(raw, host)
+}
+
+func readFileTail(path string, maxBytes int64) ([]byte, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = f.Close() }()
+	info, err := f.Stat()
+	if err != nil {
+		return nil, err
+	}
+	size := info.Size()
+	if size <= 0 {
+		return nil, nil
+	}
+	var offset int64
+	if size > maxBytes {
+		offset = size - maxBytes
+	}
+	if _, err := f.Seek(offset, 0); err != nil {
+		return nil, err
+	}
+	buf := make([]byte, size-offset)
+	n, err := f.Read(buf)
+	if err != nil && n == 0 {
+		return nil, err
+	}
+	return buf[:n], nil
+}
+
+// ClassifyAngieErrorLog parses Angie http_acme error lines from
+// /var/log/angie/error.log matching host (e.g.
+// `ACME: ACME challenge failed, server returned: ... https://emwbd.site/.well-known/acme-challenge/...: 403, acme_client: "..."`)
+// and returns a concise classified error summary.
+func ClassifyAngieErrorLog(logBytes []byte, host string) string {
+	hostLower := strings.ToLower(strings.TrimSpace(host))
+	if hostLower == "" {
+		return ""
+	}
+	var latest string
+	sc := bufio.NewScanner(bytes.NewReader(logBytes))
+	for sc.Scan() {
+		line := strings.TrimSpace(sc.Text())
+		if line == "" || !strings.Contains(line, "ACME:") {
+			continue
+		}
+		lower := strings.ToLower(line)
+		// Match host in URL (http(s)://<host>/...) or literal domain boundary.
+		if !strings.Contains(lower, "://"+hostLower+"/") &&
+			!strings.Contains(lower, "://"+hostLower+":") &&
+			!strings.Contains(lower, `"`+hostLower+`"`) &&
+			!strings.Contains(lower, " "+hostLower+" ") {
+			continue
+		}
+		if idx := strings.Index(line, "ACME:"); idx >= 0 {
+			latest = strings.TrimSpace(line[idx:])
+		} else {
+			latest = line
+		}
+	}
+	if latest == "" {
+		return ""
+	}
+	return classifyACMEErrorText(latest)
+}
+
+func classifyACMEErrorText(latest string) string {
+	lower := strings.ToLower(latest)
+	switch {
+	case strings.Contains(lower, "unauthorized") || strings.Contains(lower, ": 403") || strings.Contains(lower, " 403,"):
+		return "unauthorized/403 (WAF, bot rule, or proxy blocking challenge): " + truncateStr(latest, 200)
+	case strings.Contains(lower, ": 404") || strings.Contains(lower, " 404,"):
+		return "challenge 404 (wrong IP or DNS not pointing to edge): " + truncateStr(latest, 200)
+	case strings.Contains(lower, ": 521") || strings.Contains(lower, " 521,"):
+		return "origin down/521 (Cloudflare cannot reach edge): " + truncateStr(latest, 200)
+	case strings.Contains(lower, ": 525") || strings.Contains(lower, " 525,"):
+		return "ssl handshake/525 (Cloudflare cannot complete TLS to edge): " + truncateStr(latest, 200)
+	case strings.Contains(lower, "ratelimited") || strings.Contains(lower, "rate limit") || strings.Contains(lower, "too many certificates"):
+		return "rateLimited: " + truncateStr(latest, 200)
+	case strings.Contains(lower, "caa"):
+		return "caa: " + truncateStr(latest, 200)
+	case strings.Contains(lower, "nxdomain") || strings.Contains(lower, "dns"):
+		return "dns/NXDOMAIN: " + truncateStr(latest, 200)
+	case strings.Contains(lower, "timeout") || strings.Contains(lower, "deadline exceeded"):
+		return "timeout: " + truncateStr(latest, 200)
+	case strings.Contains(lower, "connection") || strings.Contains(lower, "refused"):
+		return "connection: " + truncateStr(latest, 200)
+	default:
+		return truncateStr(latest, 240)
+	}
 }
 
 // ClassifyJournalEntries parses `journalctl -u caddy -o json` lines where
@@ -321,21 +423,5 @@ func ClassifyJournalEntries(journalJSONLines []byte, host string) string {
 	if latest == "" {
 		return ""
 	}
-	lower := strings.ToLower(latest)
-	switch {
-	case strings.Contains(lower, "unauthorized") || strings.Contains(lower, "403"):
-		return "unauthorized/403 (wrong IP or proxy in path): " + truncateStr(latest, 200)
-	case strings.Contains(lower, "ratelimited") || strings.Contains(lower, "rate limit") || strings.Contains(lower, "too many certificates"):
-		return "rateLimited: " + truncateStr(latest, 200)
-	case strings.Contains(lower, "caa"):
-		return "caa: " + truncateStr(latest, 200)
-	case strings.Contains(lower, "nxdomain") || strings.Contains(lower, "dns"):
-		return "dns/NXDOMAIN: " + truncateStr(latest, 200)
-	case strings.Contains(lower, "timeout") || strings.Contains(lower, "deadline exceeded"):
-		return "timeout: " + truncateStr(latest, 200)
-	case strings.Contains(lower, "connection") || strings.Contains(lower, "refused"):
-		return "connection: " + truncateStr(latest, 200)
-	default:
-		return truncateStr(latest, 240)
-	}
+	return classifyACMEErrorText(latest)
 }

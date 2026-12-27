@@ -82,7 +82,25 @@ func (e *AngieEngine) RenderManual(entries []ManualDomainEntry, opts ManualRende
 
 		if hasRedir {
 			activeHostCount++
-			writeAngieManualRedirect(&b, eEntry, zoneBase+"_redir", redirFrom, redirTo, acmeEmail, accountKeyPath)
+			redirZone := zoneBase + "_redir"
+			var redirCert, redirKey, redirACMEClient string
+			var redirEmitACME bool
+			if eEntry.TLS == ManualTLSManual {
+				redirCert = filepath.ToSlash(eEntry.CertFile)
+				redirKey = filepath.ToSlash(eEntry.KeyFile)
+			} else if eEntry.TLS == ManualTLSAuto {
+				rg := partitionAngieRouteTLSGroupsForHandover(manualCertsDir, certsDir, redirZone, []string{redirFrom}, now, renewWindow, e.manualCertRoots)
+				if len(rg) > 0 {
+					redirCert = rg[0].manualCert
+					redirKey = rg[0].manualKey
+					redirACMEClient = rg[0].acmeClientID
+					redirEmitACME = rg[0].emitACMEClient
+				} else {
+					redirACMEClient = redirZone
+					redirEmitACME = true
+				}
+			}
+			writeAngieManualRedirect(&b, eEntry, redirZone, redirFrom, redirTo, acmeEmail, accountKeyPath, redirCert, redirKey, redirACMEClient, redirEmitACME)
 			b.WriteByte('\n')
 		}
 
@@ -96,15 +114,15 @@ func (e *AngieEngine) RenderManual(entries []ManualDomainEntry, opts ManualRende
 			writeAngieManualHTTPServer(&b, eEntry, zoneBase, serveHosts, upName, trustCF, systemCA, false)
 			b.WriteByte('\n')
 		case ManualTLSManual:
-			writeAngieManualTLSGroup(&b, eEntry, zoneBase, serveHosts, upName, trustCF, systemCA, acmeEmail, accountKeyPath, filepath.ToSlash(eEntry.CertFile), filepath.ToSlash(eEntry.KeyFile))
+			writeAngieManualTLSGroup(&b, eEntry, zoneBase, serveHosts, upName, trustCF, systemCA, acmeEmail, accountKeyPath, filepath.ToSlash(eEntry.CertFile), filepath.ToSlash(eEntry.KeyFile), "", false)
 		default: // ManualTLSAuto
-			groups := partitionAngieRouteTLSGroups(manualCertsDir, serveHosts, now, renewWindow)
+			groups := partitionAngieRouteTLSGroupsForHandover(manualCertsDir, certsDir, zoneBase, serveHosts, now, renewWindow, e.manualCertRoots)
 			for idx, grp := range groups {
 				gid := zoneBase
-				if len(groups) > 1 {
-					gid = fmt.Sprintf("%s_%d", zoneBase, idx)
+				if idx > 0 {
+					gid = fmt.Sprintf("%s_m%d", zoneBase, idx)
 				}
-				writeAngieManualTLSGroup(&b, eEntry, gid, grp.hosts, upName, trustCF, systemCA, acmeEmail, accountKeyPath, grp.manualCert, grp.manualKey)
+				writeAngieManualTLSGroup(&b, eEntry, gid, grp.hosts, upName, trustCF, systemCA, acmeEmail, accountKeyPath, grp.manualCert, grp.manualKey, grp.acmeClientID, grp.emitACMEClient)
 			}
 		}
 	}
@@ -157,7 +175,7 @@ func writeAngieManualUpstream(b *strings.Builder, name string, e ManualDomainEnt
 	b.WriteString("}\n")
 }
 
-func writeAngieManualRedirect(b *strings.Builder, e ManualDomainEntry, zoneID, fromHost, toHost, acmeEmail, accountKeyPath string) {
+func writeAngieManualRedirect(b *strings.Builder, e ManualDomainEntry, zoneID, fromHost, toHost, acmeEmail, accountKeyPath, certPath, keyPath, acmeClientID string, emitACMEClient bool) {
 	if e.TLS == ManualTLSNone {
 		b.WriteString("server {\n")
 		b.WriteString("\tlisten 80;\n\tlisten [::]:80;\n")
@@ -168,9 +186,13 @@ func writeAngieManualRedirect(b *strings.Builder, e ManualDomainEntry, zoneID, f
 		return
 	}
 
-	isManual := e.TLS == ManualTLSManual
-	if !isManual {
-		fmt.Fprintf(b, "acme_client %s %s", zoneID, DefaultACMEDirectoryURL)
+	isManual := certPath != "" && keyPath != ""
+	clientID := acmeClientID
+	if clientID == "" && !isManual {
+		clientID = zoneID
+	}
+	if clientID != "" && (emitACMEClient || (!isManual && acmeClientID == "")) {
+		fmt.Fprintf(b, "acme_client %s %s", clientID, DefaultACMEDirectoryURL)
 		if acmeEmail != "" {
 			fmt.Fprintf(b, " email=%s", acmeEmail)
 		}
@@ -189,20 +211,27 @@ func writeAngieManualRedirect(b *strings.Builder, e ManualDomainEntry, zoneID, f
 	b.WriteString("\tserver_name " + fromHost + ";\n")
 	b.WriteString("\tstatus_zone " + zoneID + ";\n")
 	if isManual {
-		fmt.Fprintf(b, "\tssl_certificate %s;\n\tssl_certificate_key %s;\n", filepath.ToSlash(e.CertFile), filepath.ToSlash(e.KeyFile))
+		if clientID != "" {
+			fmt.Fprintf(b, "\tacme %s;\n", clientID)
+		}
+		fmt.Fprintf(b, "\tssl_certificate %s;\n\tssl_certificate_key %s;\n", certPath, keyPath)
 	} else {
-		fmt.Fprintf(b, "\tacme %s;\n\tssl_certificate $acme_cert_%s;\n\tssl_certificate_key $acme_cert_key_%s;\n", zoneID, zoneID, zoneID)
+		fmt.Fprintf(b, "\tacme %s;\n\tssl_certificate $acme_cert_%s;\n\tssl_certificate_key $acme_cert_key_%s;\n", clientID, clientID, clientID)
 	}
 	fmt.Fprintf(b, "\treturn 308 https://%s$request_uri;\n", toHost)
 	b.WriteString("}\n")
 }
 
-func writeAngieManualTLSGroup(b *strings.Builder, e ManualDomainEntry, zoneID string, hosts []string, upName string, trustCF bool, systemCA, acmeEmail, accountKeyPath, certPath, keyPath string) {
+func writeAngieManualTLSGroup(b *strings.Builder, e ManualDomainEntry, zoneID string, hosts []string, upName string, trustCF bool, systemCA, acmeEmail, accountKeyPath, certPath, keyPath, acmeClientID string, emitACMEClient bool) {
 	serverNames := strings.Join(hosts, " ")
 	isManual := certPath != "" && keyPath != ""
+	clientID := acmeClientID
+	if clientID == "" && !isManual {
+		clientID = zoneID
+	}
 
-	if !isManual {
-		fmt.Fprintf(b, "acme_client %s %s", zoneID, DefaultACMEDirectoryURL)
+	if clientID != "" && (emitACMEClient || (!isManual && acmeClientID == "")) {
+		fmt.Fprintf(b, "acme_client %s %s", clientID, DefaultACMEDirectoryURL)
 		if acmeEmail != "" {
 			fmt.Fprintf(b, " email=%s", acmeEmail)
 		}
@@ -228,12 +257,15 @@ func writeAngieManualTLSGroup(b *strings.Builder, e ManualDomainEntry, zoneID st
 	b.WriteString("\tserver_name " + serverNames + ";\n")
 	b.WriteString("\tstatus_zone " + zoneID + ";\n\n")
 	if isManual {
+		if clientID != "" {
+			b.WriteString("\tacme " + clientID + ";\n")
+		}
 		b.WriteString("\tssl_certificate " + certPath + ";\n")
 		b.WriteString("\tssl_certificate_key " + keyPath + ";\n\n")
 	} else {
-		b.WriteString("\tacme " + zoneID + ";\n")
-		b.WriteString("\tssl_certificate $acme_cert_" + zoneID + ";\n")
-		b.WriteString("\tssl_certificate_key $acme_cert_key_" + zoneID + ";\n\n")
+		b.WriteString("\tacme " + clientID + ";\n")
+		b.WriteString("\tssl_certificate $acme_cert_" + clientID + ";\n")
+		b.WriteString("\tssl_certificate_key $acme_cert_key_" + clientID + ";\n\n")
 	}
 	writeAngieManualLocationBody(b, e, upName, trustCF, systemCA, true)
 	b.WriteString("}\n\n")

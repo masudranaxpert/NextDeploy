@@ -110,7 +110,9 @@ func TestImportCaddyCertsAndManualExpiryFallback(t *testing.T) {
 		t.Fatalf("expected renew.example.com manual cert (15d left) to fall back to ACME")
 	}
 
-	// RenderPanel mixes manual cert for app.example.com and ACME for renew.example.com!
+	// RenderPanel mixes manual cert for app.example.com and ACME for renew.example.com.
+	// Without a trusted root pool, the self-signed renew.example.com cert must NOT be
+	// kept as a renewal fallback (only chain-trusted certs stay live during renewal).
 	eng := NewAngieEngine(NewAngieEnginePaths(root), nil)
 	eng.SetManualCertClock(func() time.Time { return now }, DefaultManualCertRenewWindow)
 
@@ -137,12 +139,27 @@ func TestImportCaddyCertsAndManualExpiryFallback(t *testing.T) {
 		t.Fatalf("expected manual ssl_certificate directive %q in:\n%s", wantManual, conf)
 	}
 	if !strings.Contains(conf, "acme ") || !strings.Contains(conf, "server_name renew.example.com;") {
-		t.Fatalf("expected near-expiry renew.example.com to use acme in:\n%s", conf)
+		t.Fatalf("expected untrusted near-expiry renew.example.com to fall back to acme in:\n%s", conf)
 	}
 
-	// Advance clock past 30d window for app.example.com -> ACME takes over!
+	// Build a trusted root pool matching the test certs so we can verify the
+	// 3-state zero-downtime handover (static -> static+acme -> $acme_cert_*).
+	roots := x509.NewCertPool()
+	roots.AppendCertsFromPEM(certApp)
+	roots.AppendCertsFromPEM(certNear)
+	eng.SetManualCertRoots(roots)
+
+	// Advance clock past 30d window for app.example.com with NO ACME cert yet:
+	// Angie MUST keep serving app.example.com.crt while running `acme <clientID>;`
+	// in the background (zero downtime!).
+	acmeDir := filepath.Join(root, "var", "lib", "angie", "acme")
+	baseID := angieRouteIdent("aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee", "dom_1")
+	_ = os.MkdirAll(filepath.Join(acmeDir, strings.ToLower(baseID)), 0o700)
+	// Simulate Angie's 0-byte placeholder certificate.pem on failed issuance.
+	_ = os.WriteFile(filepath.Join(acmeDir, strings.ToLower(baseID), "certificate.pem"), nil, 0o640)
+
 	eng.SetManualCertClock(func() time.Time { return now.Add(35 * 24 * time.Hour) }, DefaultManualCertRenewWindow)
-	confAfter, err := eng.RenderPanel(RenderPanelInput{
+	confPending, err := eng.RenderPanel(RenderPanelInput{
 		PanelID:    "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee",
 		PanelName:  "vps-1",
 		ETag:       "etag-manual",
@@ -158,10 +175,132 @@ func TestImportCaddyCertsAndManualExpiryFallback(t *testing.T) {
 		},
 	})
 	if err != nil {
-		t.Fatalf("RenderPanel after expiry window: %v", err)
+		t.Fatalf("RenderPanel pending ACME: %v", err)
 	}
-	if strings.Contains(confAfter, "app.example.com.crt") || !strings.Contains(confAfter, "acme ") {
-		t.Fatalf("expected ACME takeover when <30d left, got:\n%s", confAfter)
+	if !strings.Contains(confPending, "app.example.com.crt") {
+		t.Fatalf("expected valid static cert retained while ACME cert is 0 bytes, got:\n%s", confPending)
+	}
+	if !strings.Contains(confPending, "acme "+baseID+";") || !strings.Contains(confPending, "acme_client "+baseID+" ") {
+		t.Fatalf("expected background acme directive alongside static cert, got:\n%s", confPending)
+	}
+	if strings.Contains(confPending, "$acme_cert_") {
+		t.Fatalf("must NOT switch to $acme_cert_* before certificate.pem is valid, got:\n%s", confPending)
+	}
+
+	// Once Angie finishes issuing a valid ACME cert covering app.example.com,
+	// RenderPanel switches cleanly to $acme_cert_<baseID>.
+	acmeCert, acmeKey := generateTestLeafCertAndKey(t, []string{"app.example.com"}, now.Add(34*24*time.Hour), now.Add(124*24*time.Hour))
+	roots.AppendCertsFromPEM(acmeCert)
+	_ = os.WriteFile(filepath.Join(acmeDir, strings.ToLower(baseID), "certificate.pem"), acmeCert, 0o640)
+	_ = os.WriteFile(filepath.Join(acmeDir, strings.ToLower(baseID), "private.key"), acmeKey, 0o600)
+
+	confReady, err := eng.RenderPanel(RenderPanelInput{
+		PanelID:    "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee",
+		PanelName:  "vps-1",
+		ETag:       "etag-manual",
+		OriginIPs:  []netip.Addr{netip.MustParseAddr("204.136.10.51")},
+		OriginPort: 443,
+		CAStatus:   CAStatusMissing,
+		Routes: []EdgeRoute{
+			{
+				ID:    "dom_1",
+				Kind:  KindAppDomain,
+				Hosts: []string{"app.example.com"},
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("RenderPanel ACME ready: %v", err)
+	}
+	if strings.Contains(confReady, "app.example.com.crt") || !strings.Contains(confReady, "$acme_cert_"+baseID) {
+		t.Fatalf("expected switch to $acme_cert_%s once ACME cert is valid, got:\n%s", baseID, confReady)
+	}
+}
+
+func TestAngieSeparateSANHandoverAndErrorClassifier(t *testing.T) {
+	now := time.Date(2026, 12, 27, 0, 0, 0, 0, time.UTC)
+	root := t.TempDir()
+	ep := NewAngieEnginePaths(root)
+	_ = os.MkdirAll(ep.ManualCertsDir, 0o750)
+
+	apexCert, apexKey := generateTestLeafCertAndKey(t, []string{"emwbd.site"}, now.Add(-60*24*time.Hour), now.Add(20*24*time.Hour))
+	wwwCert, wwwKey := generateTestLeafCertAndKey(t, []string{"www.emwbd.site"}, now.Add(-60*24*time.Hour), now.Add(20*24*time.Hour))
+	_ = os.WriteFile(filepath.Join(ep.ManualCertsDir, "emwbd.site.crt"), apexCert, 0o644)
+	_ = os.WriteFile(filepath.Join(ep.ManualCertsDir, "emwbd.site.key"), apexKey, 0o600)
+	_ = os.WriteFile(filepath.Join(ep.ManualCertsDir, "www.emwbd.site.crt"), wwwCert, 0o644)
+	_ = os.WriteFile(filepath.Join(ep.ManualCertsDir, "www.emwbd.site.key"), wwwKey, 0o600)
+
+	roots := x509.NewCertPool()
+	roots.AppendCertsFromPEM(apexCert)
+	roots.AppendCertsFromPEM(wwwCert)
+
+	eng := NewAngieEngine(ep, nil)
+	eng.SetManualCertClock(func() time.Time { return now }, DefaultManualCertRenewWindow)
+	eng.SetManualCertRoots(roots)
+
+	panelID := "1b8e1a3e-71ad-4ae4-b204-c839db7f70c2"
+	baseID := angieRouteIdent(panelID, "dom_19")
+
+	// Single-host ACME cert (missing www.emwbd.site) must NOT trigger cutover!
+	acmeDir := filepath.Join(ep.CertsDir, strings.ToLower(baseID))
+	_ = os.MkdirAll(acmeDir, 0o700)
+	singleACMECert, singleACMEKey := generateTestLeafCertAndKey(t, []string{"emwbd.site"}, now.Add(-time.Hour), now.Add(89*24*time.Hour))
+	roots.AppendCertsFromPEM(singleACMECert)
+	_ = os.WriteFile(filepath.Join(acmeDir, "certificate.pem"), singleACMECert, 0o640)
+	_ = os.WriteFile(filepath.Join(acmeDir, "private.key"), singleACMEKey, 0o600)
+
+	conf, err := eng.RenderPanel(RenderPanelInput{
+		PanelID:   panelID,
+		PanelName: "panel.gcloud.lol",
+		ETag:      "etag-1",
+		OriginIPs: []netip.Addr{netip.MustParseAddr("204.136.10.51")},
+		CAStatus:  CAStatusOK,
+		Routes: []EdgeRoute{
+			{ID: "dom_19", Kind: KindAppDomain, Hosts: []string{"emwbd.site", "www.emwbd.site"}},
+		},
+	})
+	if err != nil {
+		t.Fatalf("RenderPanel: %v", err)
+	}
+	if got := strings.Count(conf, "acme_client "+baseID+" "); got != 1 {
+		t.Fatalf("expected exactly 1 acme_client declaration, got %d:\n%s", got, conf)
+	}
+	if got := strings.Count(conf, "\tacme "+baseID+";"); got != 2 {
+		t.Fatalf("expected both separate static blocks to reference acme %s, got %d:\n%s", baseID, got, conf)
+	}
+	if !strings.Contains(conf, "emwbd.site.crt") || !strings.Contains(conf, "www.emwbd.site.crt") {
+		t.Fatalf("expected both separate static certs retained until ACME covers both SANs:\n%s", conf)
+	}
+	if strings.Contains(conf, "$acme_cert_") {
+		t.Fatalf("must NOT switch to $acme_cert_* while www.emwbd.site is missing from ACME cert:\n%s", conf)
+	}
+
+	// Verify in-place cert replacement changes ComputeCertFilesHash.
+	certPath := filepath.Join(ep.ManualCertsDir, "emwbd.site.crt")
+	h1 := ComputeCertFilesHash([]string{certPath})
+	newCert, _ := generateTestLeafCertAndKey(t, []string{"emwbd.site"}, now.Add(-time.Hour), now.Add(60*24*time.Hour))
+	_ = os.WriteFile(certPath, newCert, 0o644)
+	h2 := ComputeCertFilesHash([]string{certPath})
+	if h1 == "" || h2 == "" || h1 == h2 {
+		t.Fatalf("expected cert hash change on in-place replacement: h1=%q h2=%q", h1, h2)
+	}
+
+	// Verify ClassifyAngieErrorLog parses real Angie ACME failure lines.
+	sampleLog := `2026/12/26 18:44:19 [error] 97#97: ACME: ACME challenge failed, server returned: During secondary validation: 2606:4700:3031::ac43:9491: Invalid response from https://emwbd.site/.well-known/acme-challenge/A2swYd6U: 403, acme_client: "nd_74a91a_dom_19_e781d4"
+2026/12/26 18:45:00 [error] 95#95: ACME: ACME challenge failed, server returned: 2a02:4780:4c:d4::1: Invalid response from http://desimm.cloud/.well-known/acme-challenge/xyz: 404, acme_client: "nd_u_desimm"
+2026/12/17 04:17:36 [error] 35#35: ACME: ACME challenge failed, server returned: 2606:4700:3030::1: Invalid response from http://uncutbabe.com/.well-known/acme-challenge/abc: 521, acme_client: "nd_u_uncutbabe"`
+
+	if got := ClassifyAngieErrorLog([]byte(sampleLog), "emwbd.site"); !strings.Contains(got, "403") {
+		t.Fatalf("expected 403 classification for emwbd.site, got %q", got)
+	}
+	if got := ClassifyAngieErrorLog([]byte(sampleLog), "desimm.cloud"); !strings.Contains(got, "404") {
+		t.Fatalf("expected 404 classification for desimm.cloud, got %q", got)
+	}
+	if got := ClassifyAngieErrorLog([]byte(sampleLog), "uncutbabe.com"); !strings.Contains(got, "521") {
+		t.Fatalf("expected 521 classification for uncutbabe.com, got %q", got)
+	}
+	if got := ClassifyAngieErrorLog([]byte(sampleLog), "unrelated.example.com"); got != "" {
+		t.Fatalf("expected empty classification for unrelated host, got %q", got)
 	}
 }
 
