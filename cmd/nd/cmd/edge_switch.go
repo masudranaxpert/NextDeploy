@@ -13,6 +13,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -179,6 +180,27 @@ func runEdgeSwitchProxy(ops *edgeOps, args []string) error {
 		return fmt.Errorf("switch-proxy preflight validation failed (source %s left running): %w", sourceEngine, err)
 	}
 
+	// 5a/5b: When probing a live source engine, record which hosts served TLS
+	// before cutover and whether they chained to system roots so pre-existing
+	// cert_error hosts and Cloudflare Origin CA certs do not trigger false rollbacks.
+	type switchProbeExpect struct {
+		host          string
+		systemTrusted bool
+	}
+	var probeExpects []switchProbeExpect
+	if ops.probeSwitchHost == nil {
+		for _, host := range activeHosts {
+			ok, trusted := probeSwitchSourceHost(ctx, host)
+			if ok {
+				probeExpects = append(probeExpects, switchProbeExpect{host: host, systemTrusted: trusted})
+			}
+		}
+	} else {
+		for _, host := range activeHosts {
+			probeExpects = append(probeExpects, switchProbeExpect{host: host, systemTrusted: true})
+		}
+	}
+
 	// 4. Cutover: stop source service, update nd-edge unit, start target service.
 	rollback := func(cause error) error {
 		_, _ = ops.runCmd(ctx, "systemctl", "stop", targetPaths.ServiceUnit)
@@ -227,9 +249,13 @@ func runEdgeSwitchProxy(ops *edgeOps, args []string) error {
 			return rollback(fmt.Errorf("%s not active after start: %s", targetPaths.ServiceUnit, detail))
 		}
 	}
-	for _, host := range activeHosts {
-		if err := probeSwitchHostReady(ctx, ops, host); err != nil {
-			return rollback(fmt.Errorf("HTTPS probe failed for %s: %w", host, err))
+	for _, pe := range probeExpects {
+		if pe.systemTrusted {
+			if err := probeSwitchHostReady(ctx, ops, pe.host); err != nil {
+				return rollback(fmt.Errorf("HTTPS probe failed for %s: %w", pe.host, err))
+			}
+		} else if err := probeSwitchHostTLSHandshake(ctx, pe.host); err != nil {
+			return rollback(fmt.Errorf("TLS handshake probe failed for %s: %w", pe.host, err))
 		}
 	}
 
@@ -269,7 +295,7 @@ func runEdgeSwitchProxy(ops *edgeOps, args []string) error {
 		_, _ = ops.runCmd(ctx, "systemctl", "start", "nd-edge")
 	}
 
-	ui.Success("Switched edge proxy %s -> %s (imported_certs=%d, probed_hosts=%d)", sourceEngine, targetEngine, importedCount, len(activeHosts))
+	ui.Success("Switched edge proxy %s -> %s (imported_certs=%d, probed_hosts=%d)", sourceEngine, targetEngine, importedCount, len(probeExpects))
 	return nil
 }
 
@@ -388,12 +414,12 @@ func stageAndValidateSwitchConfig(ctx context.Context, ops *edgeOps, targetEng e
 		return 0, nil, nil, err
 	}
 
-	nextGen := meta.CurrentGen + 1
-	if nextGen <= 0 {
-		nextGen = 1
-	}
+	nextGen := nextSwitchGenerationNumber(ep.ManagedDir, meta.CurrentGen)
 	panelDir := ep.PanelGenDir(nextGen)
 	originDir := ep.OriginGenDir(nextGen)
+	// Remove any stale partial directory before staging (5c).
+	_ = os.RemoveAll(panelDir)
+	_ = os.RemoveAll(originDir)
 	if err := os.MkdirAll(panelDir, 0o750); err != nil {
 		return 0, nil, nil, err
 	}
@@ -508,7 +534,10 @@ func renderCachedPanelsForEngine(paths edge.Paths, eng edge.Engine, cfg *edge.Co
 					}
 				}
 				keptHosts = append(keptHosts, norm)
-				hostSet[norm] = struct{}{}
+				// 5a: only add hosts that are not known cert_error to the post-switch probe list.
+				if hs, ok := st.HostStates[norm]; !ok || hs.State == edge.StateActive {
+					hostSet[norm] = struct{}{}
+				}
 			}
 			if len(keptHosts) > 0 {
 				r2 := rt
@@ -582,6 +611,93 @@ func probeSwitchHost(ctx context.Context, ops *edgeOps, host string) error {
 		return err
 	}
 	_ = resp.Body.Close()
+	return nil
+}
+
+func nextSwitchGenerationNumber(managedDir string, currentGen int) int {
+	maxGen := currentGen
+	if maxGen < 0 {
+		maxGen = 0
+	}
+	entries, err := os.ReadDir(managedDir)
+	if err == nil {
+		for _, e := range entries {
+			if !e.IsDir() {
+				continue
+			}
+			for _, prefix := range []string{"panels.gen-", "origins.gen-"} {
+				if strings.HasPrefix(e.Name(), prefix) {
+					if n, err := strconv.Atoi(strings.TrimPrefix(e.Name(), prefix)); err == nil && n > maxGen {
+						maxGen = n
+					}
+				}
+			}
+		}
+	}
+	return maxGen + 1
+}
+
+// probeSwitchSourceHost checks whether host currently completes TLS on the
+// running source engine (127.0.0.1:443) and whether its cert chains to system roots.
+func probeSwitchSourceHost(ctx context.Context, host string) (ok bool, systemTrusted bool) {
+	if err := probeSwitchTLS(ctx, host, false); err == nil {
+		return true, true
+	}
+	if err := probeSwitchTLS(ctx, host, true); err == nil {
+		return true, false
+	}
+	return false, false
+}
+
+// probeSwitchHostTLSHandshake verifies TLS handshake + hostname match against
+// 127.0.0.1:443 without requiring system roots (used for Origin CA / self-signed
+// certs that already served in that mode before switch-proxy).
+func probeSwitchHostTLSHandshake(ctx context.Context, host string) error {
+	var lastErr error
+	for attempt := 0; attempt < 10; attempt++ {
+		err := probeSwitchTLS(ctx, host, true)
+		if err == nil {
+			return nil
+		}
+		lastErr = err
+		if !strings.Contains(strings.ToLower(err.Error()), "connection refused") {
+			return err
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(300 * time.Millisecond):
+		}
+	}
+	return lastErr
+}
+
+func probeSwitchTLS(ctx context.Context, host string, skipRootVerify bool) error {
+	cctx, cancel := context.WithTimeout(ctx, 4*time.Second)
+	defer cancel()
+	dialer := &net.Dialer{Timeout: 3 * time.Second}
+	raw, err := dialer.DialContext(cctx, "tcp", "127.0.0.1:443")
+	if err != nil {
+		return err
+	}
+	conn := tls.Client(raw, &tls.Config{
+		ServerName:         host,
+		MinVersion:         tls.VersionTLS12,
+		InsecureSkipVerify: skipRootVerify,
+	})
+	_ = conn.SetDeadline(time.Now().Add(4 * time.Second))
+	if err := conn.HandshakeContext(cctx); err != nil {
+		_ = conn.Close()
+		return err
+	}
+	state := conn.ConnectionState()
+	_ = conn.Close()
+	if len(state.PeerCertificates) == 0 {
+		return errors.New("no peer certificate presented")
+	}
+	if err := state.PeerCertificates[0].VerifyHostname(host); err != nil {
+		return err
+	}
 	return nil
 }
 

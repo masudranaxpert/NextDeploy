@@ -1814,6 +1814,7 @@ func deriveManualHostStatus(
 			}
 			return edge.StateActive, d, exp, pr.Issuer
 		}
+		return edge.StateIssuing, pr.ErrDetail, "", ""
 	}
 	return edge.StateIssuing, "", "", ""
 }

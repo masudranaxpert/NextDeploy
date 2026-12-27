@@ -58,6 +58,18 @@ jobs:
           echo "version=$VERSION" >> "$GITHUB_OUTPUT"
           echo "Building $TAG ($VERSION)"
 
+      # ── Build fresh frontend bundle ──────────────────────────────────────────
+      - name: Set up Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+
+      - name: Build frontend bundle
+        run: |
+          npm ci --no-audit --no-fund --legacy-peer-deps
+          npm run build
+
       # ── Set up QEMU (multi-arch: amd64 + arm64) ───────────────────────────────
       - name: Set up QEMU
         uses: docker/setup-qemu-action@v3
@@ -84,6 +96,8 @@ jobs:
           context: .
           platforms: linux/amd64,linux/arm64
           push: true
+          build-args: |
+            VERSION=${{ steps.version.outputs.tag }}
           tags: |
             ${{ env.IMAGE_NAME }}:${{ steps.version.outputs.tag }}
             ${{ env.IMAGE_NAME }}:${{ steps.version.outputs.version }}
@@ -207,6 +221,7 @@ jobs:
             echo "| \`nd-<os>-<arch>\` | **NextDeploy CLI & Edge Shield (\`nd\` / \`nd edge\`)** — install via \`install-nd.sh\` or upgrade via \`nd edge upgrade\` |"
             echo "| \`nextdeploy-panel-<os>-<arch>\` | **NextDeploy Panel Server** (standalone binary; Docker setups pull \`${IMAGE}:${TAG}\`) |"
             echo "| \`SHA256SUMS.txt\` | SHA-256 checksums for \`nd\` release binaries |"
+            echo "| \`SHA256SUMS-panel.txt\` | SHA-256 checksums for \`nextdeploy-panel\` release binaries |"
             echo ""
             echo "**Docker image**"
             echo '```bash'
@@ -331,12 +346,15 @@ jobs:
             echo "Building ${OUT}..."
             CGO_ENABLED=0 GOOS="${GOOS}" GOARCH="${GOARCH}" go build -trimpath -ldflags="-s -w -X main.version=${VERSION}" -o "${OUT}" .
           done
+          sha256sum nextdeploy-panel-* > SHA256SUMS-panel.txt
 
       - name: Upload NextDeploy Panel binaries to Release
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ github.ref_name }}
-          files: nextdeploy-panel-*
+          files: |
+            nextdeploy-panel-*
+            SHA256SUMS-panel.txt
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 

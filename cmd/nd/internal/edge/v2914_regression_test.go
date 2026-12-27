@@ -323,16 +323,22 @@ func TestV2914ReloadConfigSpawnsAndStopsPollers(t *testing.T) {
 		_ = d.Run(ctx)
 	}()
 
-	// Wait briefly for initial poller spawn.
-	time.Sleep(50 * time.Millisecond)
-	d.mu.Lock()
-	if len(d.pollerCancels) != 1 {
+	// Poll with a deadline for initial poller spawn (Run calls CheckAlive first).
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		d.mu.Lock()
+		n := len(d.pollerCancels)
 		d.mu.Unlock()
-		cancel()
-		<-done
-		t.Fatalf("expected 1 active poller, got %d", len(d.pollerCancels))
+		if n == 1 {
+			break
+		}
+		if time.Now().After(deadline) {
+			cancel()
+			<-done
+			t.Fatalf("expected 1 active poller within deadline, got %d", n)
+		}
+		time.Sleep(10 * time.Millisecond)
 	}
-	d.mu.Unlock()
 
 	// Add panel p2 via config reload -> poller spawned dynamically.
 	cfg.Panels = append(cfg.Panels, PanelConfig{PanelID: "p2", PanelName: "panel-2", URL: "http://127.0.0.1:1", Token: "t2", PollIntervalSec: 60})

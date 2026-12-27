@@ -78,7 +78,7 @@ export const EdgeDomainStatusBadge: React.FC<EdgeDomainStatusProps> = ({
   switch (state) {
     case 'active': {
       const exp = formatCertExpiry(edgeStatus.cert_not_after);
-      const overdue = exp.renewOverdue || detail === 'cert_renew_overdue';
+      const overdue = exp.renewOverdue || detail.includes('cert_renew_overdue');
       return overdue ? (
         <span
           className="inline-flex items-center gap-1 rounded-md border border-amber-500/30 bg-amber-500/10 px-2 py-0.5 text-[11px] font-medium text-amber-300"

@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"panel/internal/db"
@@ -238,6 +239,18 @@ func (p *Panel) cachedOriginCA(ctx context.Context, now time.Time, fetch func(co
 	}
 	p.originCACacheMu.Unlock()
 
+	// L4: single-flight fetch mutex prevents concurrent polls from storming docker exec.
+	p.originCAFetchMu.Lock()
+	defer p.originCAFetchMu.Unlock()
+
+	p.originCACacheMu.Lock()
+	if p.originCACacheOK && now.Sub(p.originCACacheAt) < originCACacheTTL {
+		pem, sha256Hex = p.originCACachePEM, p.originCACacheSHA
+		p.originCACacheMu.Unlock()
+		return pem, sha256Hex, "ok"
+	}
+	p.originCACacheMu.Unlock()
+
 	pem, sha256Hex, status = fetch(ctx)
 	p.originCACacheMu.Lock()
 	defer p.originCACacheMu.Unlock()
@@ -279,8 +292,12 @@ func (p *Panel) readOriginCaddyRootCAUncached(ctx context.Context) (pem string, 
 
 	// 2b. On Angie/Ferron the Caddy container is gone: the internal PKI root is the same Caddy
 	//     root (see alignPKIWithCaddyRoot) or, on a server that never ran Caddy, the panel's own.
-	if data, rerr := os.ReadFile(filepath.Join(pki.DefaultCADir, pki.CACertFilename)); rerr == nil && strings.Contains(string(data), "-----BEGIN CERTIFICATE-----") {
-		return format(string(data))
+	//     M6: skip this fallback on Caddy engine so a brief docker exec failure reuses the
+	//     last-good cached Caddy CA instead of caching a potentially stale PKI file for 60s.
+	if !p.isCaddyEngine() {
+		if data, rerr := os.ReadFile(filepath.Join(pki.DefaultCADir, pki.CACertFilename)); rerr == nil && strings.Contains(string(data), "-----BEGIN CERTIFICATE-----") {
+			return format(string(data))
+		}
 	}
 
 	// 3. Fallback: query Caddy Admin API on internal docker network
@@ -1634,14 +1651,20 @@ func (p *Panel) StartShieldNodeHealthLoop() {
 }
 
 func (p *Panel) probeAllShieldNodes() {
-	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-	defer cancel()
-
-	nodes, err := p.DB.ListShieldNodes(ctx)
+	listCtx, listCancel := context.WithTimeout(context.Background(), 5*time.Second)
+	nodes, err := p.DB.ListShieldNodes(listCtx)
+	listCancel()
 	if err != nil || len(nodes) == 0 {
 		return
 	}
 
+	// A1/A2: probe concurrently with bounded concurrency and per-node contexts so
+	// unreachable nodes never starve later nodes, and do NOT refresh last_heartbeat_at
+	// for registered nd-edge nodes (edge_id != "") so dead daemons do not look alive
+	// or trigger 409 token_in_use on reinstall.
+	const maxParallel = 8
+	sem := make(chan struct{}, maxParallel)
+	var wg sync.WaitGroup
 	for _, node := range nodes {
 		if node.Status == "unregistered" {
 			continue
@@ -1650,16 +1673,33 @@ func (p *Panel) probeAllShieldNodes() {
 		if ip == "" {
 			continue
 		}
-		// Probe TCP port 80 with short 2.5s timeout
-		conn, err := net.DialTimeout("tcp", net.JoinHostPort(ip, "80"), 2500*time.Millisecond)
-		if err == nil {
-			_ = conn.Close()
-			_ = p.DB.UpdateShieldNodeHeartbeat(ctx, node.ID)
-		} else {
-			// If last heartbeat was more than 10 minutes ago and unreachable, mark offline
-			if node.LastHeartbeatAt != nil && time.Since(*node.LastHeartbeatAt) > 10*time.Minute && node.Status == "connected" {
-				_ = p.DB.UpdateShieldNodeStatus(ctx, node.ID, "offline")
+		n := node
+		wg.Add(1)
+		sem <- struct{}{}
+		go func() {
+			defer wg.Done()
+			defer func() { <-sem }()
+
+			dialCtx, dialCancel := context.WithTimeout(context.Background(), 2500*time.Millisecond)
+			d := net.Dialer{Timeout: 2500 * time.Millisecond}
+			conn, dialErr := d.DialContext(dialCtx, "tcp", net.JoinHostPort(ip, "80"))
+			dialCancel()
+
+			dbCtx, dbCancel := context.WithTimeout(context.Background(), 3*time.Second)
+			defer dbCancel()
+			if dialErr == nil {
+				_ = conn.Close()
+				if strings.TrimSpace(n.EdgeID) != "" {
+					if n.Status == "offline" {
+						_ = p.DB.UpdateShieldNodeStatus(dbCtx, n.ID, "connected")
+					}
+				} else {
+					_ = p.DB.UpdateShieldNodeHeartbeat(dbCtx, n.ID)
+				}
+			} else if n.LastHeartbeatAt != nil && time.Since(*n.LastHeartbeatAt) > 10*time.Minute && n.Status == "connected" {
+				_ = p.DB.UpdateShieldNodeStatus(dbCtx, n.ID, "offline")
 			}
-		}
+		}()
 	}
+	wg.Wait()
 }

@@ -12,6 +12,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"time"
 )
@@ -21,7 +22,12 @@ const (
 	certRenewWarnWindow    = 14 * 24 * time.Hour
 	defaultTLSProbeTarget  = "127.0.0.1:443"
 	DefaultAngieErrorLog   = "/var/log/angie/error.log"
-	angieErrorLogTailBytes = 256 * 1024
+	angieErrorLogTailBytes = 1024 * 1024
+)
+
+var (
+	reCAAToken = regexp.MustCompile(`\bcaa\b`)
+	reDNSError = regexp.MustCompile(`\b(nxdomain|servfail|no valid a records|dns problem|dns:|lookup\s+\S+:)\b`)
 )
 
 // CertProbe verifies locally served TLS certificates via 127.0.0.1:443 SNI
@@ -31,6 +37,7 @@ type CertProbe struct {
 	RootCAs           *x509.CertPool
 	Systemd           SystemdRunner
 	DialTimout        time.Duration
+	RenewWarnWindow   time.Duration
 	CertsDir          string
 	ManualCertsDir    string
 	AngieErrorLogPath string
@@ -119,7 +126,11 @@ func (p *CertProbe) ProbeHost(ctx context.Context, host string, now time.Time) P
 		issuer = leaf.Issuer.String()
 	}
 
-	renewWarn := leaf.NotAfter.Sub(now) < certRenewWarnWindow
+	warnWindow := p.RenewWarnWindow
+	if warnWindow <= 0 {
+		warnWindow = certRenewWarnWindow
+	}
+	renewWarn := leaf.NotAfter.Sub(now) < warnWindow
 	return ProbeResult{
 		Valid:     true,
 		NotAfter:  &notAfter,
@@ -272,9 +283,11 @@ func certFileValidForHost(path, host string, now time.Time) bool {
 
 func (p *CertProbe) classifyCertErrorFromJournal(ctx context.Context, host string) string {
 	if p.AngieErrorLogPath != "" {
-		if raw, err := readFileTail(p.AngieErrorLogPath, angieErrorLogTailBytes); err == nil && len(raw) > 0 {
-			if detail := ClassifyAngieErrorLog(raw, host); detail != "" {
-				return detail
+		for _, logPath := range []string{p.AngieErrorLogPath, p.AngieErrorLogPath + ".1"} {
+			if raw, err := readFileTail(logPath, angieErrorLogTailBytes); err == nil && len(raw) > 0 {
+				if detail := ClassifyAngieErrorLog(raw, host); detail != "" {
+					return detail
+				}
 			}
 		}
 	}
@@ -357,19 +370,21 @@ func ClassifyAngieErrorLog(logBytes []byte, host string) string {
 func classifyACMEErrorText(latest string) string {
 	lower := strings.ToLower(latest)
 	switch {
-	case strings.Contains(lower, "unauthorized") || strings.Contains(lower, ": 403") || strings.Contains(lower, " 403,"):
-		return "unauthorized/403 (WAF, bot rule, or proxy blocking challenge): " + truncateStr(latest, 200)
 	case strings.Contains(lower, ": 404") || strings.Contains(lower, " 404,"):
 		return "challenge 404 (wrong IP or DNS not pointing to edge): " + truncateStr(latest, 200)
+	case strings.Contains(lower, ": 403") || strings.Contains(lower, " 403,"):
+		return "unauthorized/403 (WAF, bot rule, or proxy blocking challenge): " + truncateStr(latest, 200)
 	case strings.Contains(lower, ": 521") || strings.Contains(lower, " 521,"):
 		return "origin down/521 (Cloudflare cannot reach edge): " + truncateStr(latest, 200)
 	case strings.Contains(lower, ": 525") || strings.Contains(lower, " 525,"):
 		return "ssl handshake/525 (Cloudflare cannot complete TLS to edge): " + truncateStr(latest, 200)
+	case strings.Contains(lower, "unauthorized"):
+		return "unauthorized/403 (WAF, bot rule, or proxy blocking challenge): " + truncateStr(latest, 200)
 	case strings.Contains(lower, "ratelimited") || strings.Contains(lower, "rate limit") || strings.Contains(lower, "too many certificates"):
 		return "rateLimited: " + truncateStr(latest, 200)
-	case strings.Contains(lower, "caa"):
+	case reCAAToken.MatchString(lower):
 		return "caa: " + truncateStr(latest, 200)
-	case strings.Contains(lower, "nxdomain") || strings.Contains(lower, "dns"):
+	case reDNSError.MatchString(lower):
 		return "dns/NXDOMAIN: " + truncateStr(latest, 200)
 	case strings.Contains(lower, "timeout") || strings.Contains(lower, "deadline exceeded"):
 		return "timeout: " + truncateStr(latest, 200)

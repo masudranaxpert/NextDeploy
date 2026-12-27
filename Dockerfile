@@ -2,6 +2,7 @@
 FROM golang:1.24-alpine AS build
 ARG TARGETOS=linux
 ARG TARGETARCH=amd64
+ARG VERSION=dev
 WORKDIR /src
 
 # Download dependencies
@@ -12,7 +13,7 @@ RUN go mod download
 COPY . .
 
 # Compile static Go binary natively with target architecture (bypasses slow QEMU emulation)
-RUN CGO_ENABLED=0 GOOS=$TARGETOS GOARCH=$TARGETARCH go build -trimpath -ldflags="-s -w" -o /panel .
+RUN CGO_ENABLED=0 GOOS=$TARGETOS GOARCH=$TARGETARCH go build -trimpath -ldflags="-s -w -X main.version=${VERSION}" -o /panel .
 
 # The AI assistant (omp engine, ~250 MB) is not part of the image. It is an optional plugin:
 # Settings → AI assistant or `nd ai enable` downloads the pinned release into

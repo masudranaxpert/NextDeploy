@@ -228,13 +228,102 @@ func LoadFallbackManualCert(certsDir, host string, now time.Time, rootCAs *x509.
 	return certPath, keyPath, leaf, ok
 }
 
-// LoadBestManualCert finds the best key-matched, hostname-covering manual cert
-// in certsDir for host without rejecting on chain trust or expiry (C1/C2).
-// Ranking: trusted+valid (latest expiry) > untrusted+valid (latest expiry) >
-// expired (latest expiry). Never returns an empty pair if any key-matched cert
-// covering host exists on disk.
-func LoadBestManualCert(certsDir, host string, now time.Time, rootCAs *x509.CertPool) (certPath, keyPath string, leaf *x509.Certificate, trusted, ok bool) {
+// CertInventory indexes all parseable certificate/key pairs in a manual certs
+// directory once per render so multi-host renders run in O(certs + hosts)
+// instead of rescanning the directory for every host (M1).
+type CertInventory struct {
+	roots     *x509.CertPool
+	byHost    map[string][]certInventoryEntry
+	wildcards []certInventoryEntry
+	byStem    map[string][]certInventoryEntry
+	all       []certInventoryEntry
+}
+
+type certInventoryEntry struct {
+	certPath string
+	keyPath  string
+	certPEM  []byte
+	leaf     *x509.Certificate
+	stem     string
+}
+
+// NewCertInventory scans certsDir once and parses every valid or expired
+// <stem>.crt + <stem>.key pair. Chain verification roots are loaded once.
+func NewCertInventory(certsDir string, rootCAs *x509.CertPool) *CertInventory {
+	inv := &CertInventory{
+		roots:  rootCAs,
+		byHost: make(map[string][]certInventoryEntry),
+		byStem: make(map[string][]certInventoryEntry),
+	}
 	if strings.TrimSpace(certsDir) == "" {
+		return inv
+	}
+	if inv.roots == nil {
+		inv.roots, _ = x509.SystemCertPool()
+	}
+	entries, err := os.ReadDir(certsDir)
+	if err != nil {
+		return inv
+	}
+	for _, e := range entries {
+		if e.IsDir() || !strings.HasSuffix(strings.ToLower(e.Name()), ".crt") {
+			continue
+		}
+		stem := strings.TrimSuffix(e.Name(), filepath.Ext(e.Name()))
+		cp := filepath.Join(certsDir, e.Name())
+		kp := filepath.Join(certsDir, stem+".key")
+		certPEM, err := os.ReadFile(cp)
+		if err != nil {
+			continue
+		}
+		keyPEM, err := os.ReadFile(kp)
+		if err != nil {
+			continue
+		}
+		parsed, err := parseKeyPairIgnoreExpiry(certPEM, keyPEM)
+		if err != nil {
+			continue
+		}
+		ent := certInventoryEntry{
+			certPath: cp,
+			keyPath:  kp,
+			certPEM:  certPEM,
+			leaf:     parsed,
+			stem:     strings.ToLower(stem),
+		}
+		inv.all = append(inv.all, ent)
+		inv.byStem[ent.stem] = append(inv.byStem[ent.stem], ent)
+		indexed := false
+		for _, dns := range parsed.DNSNames {
+			d := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(dns)), ".")
+			if d == "" {
+				continue
+			}
+			indexed = true
+			if strings.HasPrefix(d, "*.") {
+				inv.wildcards = append(inv.wildcards, ent)
+			} else {
+				inv.byHost[d] = append(inv.byHost[d], ent)
+			}
+		}
+		if !indexed && parsed.Subject.CommonName != "" {
+			cn := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(parsed.Subject.CommonName)), ".")
+			if strings.HasPrefix(cn, "*.") {
+				inv.wildcards = append(inv.wildcards, ent)
+			} else if cn != "" {
+				inv.byHost[cn] = append(inv.byHost[cn], ent)
+			}
+		}
+	}
+	return inv
+}
+
+// BestManualCert finds the highest-ranked key-matched, hostname-covering manual
+// cert for host across both <host>.crt and multi-SAN/wildcard certs.
+// Ranking: valid+trusted (latest expiry) > valid+untrusted (latest expiry) >
+// expired (latest expiry).
+func (inv *CertInventory) BestManualCert(host string, now time.Time) (certPath, keyPath string, leaf *x509.Certificate, trusted, ok bool) {
+	if inv == nil || len(inv.all) == 0 {
 		return "", "", nil, false, false
 	}
 	normHost, verr := NormalizeAndValidateHost(host, "")
@@ -246,11 +335,9 @@ func LoadBestManualCert(certsDir, host string, now time.Time, rootCAs *x509.Cert
 	}
 
 	type candidate struct {
-		certPath string
-		keyPath  string
-		leaf     *x509.Certificate
-		valid    bool
-		trusted  bool
+		ent     certInventoryEntry
+		valid   bool
+		trusted bool
 	}
 	better := func(a, b candidate) bool {
 		if a.valid != b.valid {
@@ -259,73 +346,104 @@ func LoadBestManualCert(certsDir, host string, now time.Time, rootCAs *x509.Cert
 		if a.trusted != b.trusted {
 			return a.trusted
 		}
-		return a.leaf.NotAfter.After(b.leaf.NotAfter)
-	}
-	inspect := func(cp, kp string) (candidate, bool) {
-		certPEM, err := os.ReadFile(cp)
-		if err != nil {
-			return candidate{}, false
-		}
-		keyPEM, err := os.ReadFile(kp)
-		if err != nil {
-			return candidate{}, false
-		}
-		parsed, err := parseKeyPairIgnoreExpiry(certPEM, keyPEM)
-		if err != nil {
-			return candidate{}, false
-		}
-		if parsed.VerifyHostname(normHost) != nil {
-			return candidate{}, false
-		}
-		valid := !now.Before(parsed.NotBefore) && now.Before(parsed.NotAfter)
-		tr := valid && verifyCertChainForHost(certPEM, parsed, normHost, now, rootCAs)
-		return candidate{
-			certPath: cp,
-			keyPath:  kp,
-			leaf:     parsed,
-			valid:    valid,
-			trusted:  tr,
-		}, true
+		return a.ent.leaf.NotAfter.After(b.ent.leaf.NotAfter)
 	}
 
+	seen := make(map[string]struct{})
 	var best candidate
 	var haveBest bool
-
-	// Fast path: <certsDir>/<host>.{crt,key}.
-	if c, found := inspect(filepath.Join(certsDir, normHost+".crt"), filepath.Join(certsDir, normHost+".key")); found {
-		best = c
-		haveBest = true
-		if c.valid && c.trusted {
-			return c.certPath, c.keyPath, c.leaf, true, true
+	consider := func(ent certInventoryEntry) {
+		if _, dup := seen[ent.certPath]; dup {
+			return
+		}
+		seen[ent.certPath] = struct{}{}
+		if ent.leaf.VerifyHostname(normHost) != nil {
+			return
+		}
+		valid := !now.Before(ent.leaf.NotBefore) && now.Before(ent.leaf.NotAfter)
+		tr := valid && verifyCertChainForHost(ent.certPEM, ent.leaf, normHost, now, inv.roots)
+		c := candidate{ent: ent, valid: valid, trusted: tr}
+		if !haveBest || better(c, best) {
+			best = c
+			haveBest = true
 		}
 	}
 
-	// Fallback scan for multi-SAN certs stored under another filename in certsDir.
-	entries, err := os.ReadDir(certsDir)
-	if err == nil {
-		for _, e := range entries {
-			if e.IsDir() || !strings.HasSuffix(strings.ToLower(e.Name()), ".crt") {
-				continue
-			}
-			stem := strings.TrimSuffix(e.Name(), filepath.Ext(e.Name()))
-			if strings.EqualFold(stem, normHost) {
-				continue
-			}
-			c, found := inspect(filepath.Join(certsDir, e.Name()), filepath.Join(certsDir, stem+".key"))
-			if !found {
-				continue
-			}
-			if !haveBest || better(c, best) {
-				best = c
-				haveBest = true
-			}
-		}
+	for _, ent := range inv.byHost[normHost] {
+		consider(ent)
 	}
-
+	for _, ent := range inv.byStem[normHost] {
+		consider(ent)
+	}
+	for _, ent := range inv.wildcards {
+		consider(ent)
+	}
 	if !haveBest {
 		return "", "", nil, false, false
 	}
-	return best.certPath, best.keyPath, best.leaf, best.trusted, true
+	return best.ent.certPath, best.ent.keyPath, best.ent.leaf, best.trusted, true
+}
+
+// UsableManualCert returns the longest-lived valid manual cert covering host
+// that has more than renewWindow remaining before expiry.
+func (inv *CertInventory) UsableManualCert(host string, now time.Time, renewWindow time.Duration) (certPath, keyPath string, leaf *x509.Certificate, ok bool) {
+	if inv == nil || len(inv.all) == 0 {
+		return "", "", nil, false
+	}
+	normHost, verr := NormalizeAndValidateHost(host, "")
+	if verr != nil {
+		return "", "", nil, false
+	}
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
+	if renewWindow < 0 {
+		renewWindow = 0
+	}
+	seen := make(map[string]struct{})
+	var best certInventoryEntry
+	var haveBest bool
+	consider := func(ent certInventoryEntry) {
+		if _, dup := seen[ent.certPath]; dup {
+			return
+		}
+		seen[ent.certPath] = struct{}{}
+		if ent.leaf.VerifyHostname(normHost) != nil {
+			return
+		}
+		if now.Before(ent.leaf.NotBefore) || !now.Before(ent.leaf.NotAfter) {
+			return
+		}
+		if ent.leaf.NotAfter.Sub(now) <= renewWindow {
+			return
+		}
+		if !haveBest || ent.leaf.NotAfter.After(best.leaf.NotAfter) {
+			best = ent
+			haveBest = true
+		}
+	}
+	for _, ent := range inv.byHost[normHost] {
+		consider(ent)
+	}
+	for _, ent := range inv.byStem[normHost] {
+		consider(ent)
+	}
+	for _, ent := range inv.wildcards {
+		consider(ent)
+	}
+	if !haveBest {
+		return "", "", nil, false
+	}
+	return best.certPath, best.keyPath, best.leaf, true
+}
+
+// LoadBestManualCert finds the best key-matched, hostname-covering manual cert
+// in certsDir for host without rejecting on chain trust or expiry (C1/C2).
+// Ranking: trusted+valid (latest expiry) > untrusted+valid (latest expiry) >
+// expired (latest expiry). Never returns an empty pair if any key-matched cert
+// covering host exists on disk.
+func LoadBestManualCert(certsDir, host string, now time.Time, rootCAs *x509.CertPool) (certPath, keyPath string, leaf *x509.Certificate, trusted, ok bool) {
+	return NewCertInventory(certsDir, rootCAs).BestManualCert(host, now)
 }
 
 func parseKeyPairIgnoreExpiry(certPEM, keyPEM []byte) (*x509.Certificate, error) {
@@ -347,20 +465,129 @@ func parseKeyPairIgnoreExpiry(certPEM, keyPEM []byte) (*x509.Certificate, error)
 	return nil, errors.New("missing CERTIFICATE PEM block")
 }
 
+// loadAngieACMECert reads and parses <certsDir>/<lowercase zoneID>/certificate.pem
+// + private.key without checking hostname coverage.
+func loadAngieACMECert(certsDir, zoneID string, now time.Time, rootCAs *x509.CertPool) (*x509.Certificate, []byte, bool) {
+	if strings.TrimSpace(certsDir) == "" || strings.TrimSpace(zoneID) == "" {
+		return nil, nil, false
+	}
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
+	dir := filepath.Join(certsDir, strings.ToLower(strings.TrimSpace(zoneID)))
+	certPEM, err := os.ReadFile(filepath.Join(dir, "certificate.pem"))
+	if err != nil || len(certPEM) == 0 {
+		return nil, nil, false
+	}
+	keyPEM, err := os.ReadFile(filepath.Join(dir, "private.key"))
+	if err != nil || len(keyPEM) == 0 {
+		return nil, nil, false
+	}
+	leaf, err := parseAndVerifyKeyPair(certPEM, keyPEM, now)
+	if err != nil {
+		return nil, nil, false
+	}
+	if rootCAs != nil {
+		if !verifyCertChainForHost(certPEM, leaf, "", now, rootCAs) {
+			return nil, nil, false
+		}
+	}
+	return leaf, certPEM, true
+}
+
 // FindReadyAngieACMEStore checks candidateClientIDs in order (e.g. primary ID
 // followed by legacy "<id>_0") and returns the first Angie http_acme store dir
 // whose certificate.pem + private.key is valid, non-expired, and covers all hosts.
 func FindReadyAngieACMEStore(certsDir string, candidateClientIDs []string, hosts []string, now time.Time, rootCAs *x509.CertPool) (string, bool) {
+	id, _, ok := FindReadyAngieACMEStoreWithLeaf(certsDir, candidateClientIDs, hosts, now, rootCAs)
+	return id, ok
+}
+
+// FindReadyAngieACMEStoreWithLeaf returns the valid Angie http_acme store ID
+// and parsed leaf certificate covering every host in hosts.
+func FindReadyAngieACMEStoreWithLeaf(certsDir string, candidateClientIDs []string, hosts []string, now time.Time, rootCAs *x509.CertPool) (string, *x509.Certificate, bool) {
+	if len(hosts) == 0 {
+		return "", nil, false
+	}
 	for _, cid := range candidateClientIDs {
 		id := strings.TrimSpace(cid)
 		if id == "" {
 			continue
 		}
-		if IsAngieACMECertReady(certsDir, id, hosts, now, rootCAs) {
-			return id, true
+		leaf, certPEM, ok := loadAngieACMECert(certsDir, id, now, rootCAs)
+		if !ok {
+			continue
+		}
+		allOK := true
+		for _, host := range hosts {
+			normHost, verr := NormalizeAndValidateHost(host, "")
+			if verr != nil || leaf.VerifyHostname(normHost) != nil {
+				allOK = false
+				break
+			}
+		}
+		if !allOK {
+			continue
+		}
+		if rootCAs != nil && !verifyCertChainForHost(certPEM, leaf, hosts[0], now, rootCAs) {
+			continue
+		}
+		return id, leaf, true
+	}
+	return "", nil, false
+}
+
+// FindBestCoveringAngieACMEStore evaluates candidateClientIDs and selects the
+// valid store covering the most hosts in targetHosts (tie-break: earlier
+// candidate ID, then latest NotAfter). This prevents losing a valid ACME cert
+// when adding a new host or toggling www on a legacy "_0" store (H-C, M3).
+func FindBestCoveringAngieACMEStore(certsDir string, candidateClientIDs []string, targetHosts []string, now time.Time, rootCAs *x509.CertPool) (storeID string, leaf *x509.Certificate, covered map[string]bool, ok bool) {
+	if len(targetHosts) == 0 {
+		return "", nil, nil, false
+	}
+	bestCount := 0
+	var bestLeaf *x509.Certificate
+	var bestID string
+	var bestCovered map[string]bool
+
+	for _, cid := range candidateClientIDs {
+		id := strings.TrimSpace(cid)
+		if id == "" {
+			continue
+		}
+		candLeaf, certPEM, valid := loadAngieACMECert(certsDir, id, now, rootCAs)
+		if !valid {
+			continue
+		}
+		cov := make(map[string]bool)
+		var firstCovered string
+		for _, host := range targetHosts {
+			normHost, verr := NormalizeAndValidateHost(host, "")
+			if verr != nil || candLeaf.VerifyHostname(normHost) != nil {
+				continue
+			}
+			cov[host] = true
+			if firstCovered == "" {
+				firstCovered = normHost
+			}
+		}
+		if len(cov) == 0 {
+			continue
+		}
+		if rootCAs != nil && firstCovered != "" && !verifyCertChainForHost(certPEM, candLeaf, firstCovered, now, rootCAs) {
+			continue
+		}
+		if len(cov) > bestCount || (len(cov) == bestCount && bestLeaf != nil && candLeaf.NotAfter.After(bestLeaf.NotAfter)) {
+			bestCount = len(cov)
+			bestID = id
+			bestLeaf = candLeaf
+			bestCovered = cov
 		}
 	}
-	return "", false
+	if bestCount == 0 {
+		return "", nil, nil, false
+	}
+	return bestID, bestLeaf, bestCovered, true
 }
 
 // IsAngieACMECertReady reports whether Angie's http_acme store contains a valid,
@@ -368,41 +595,10 @@ func FindReadyAngieACMEStore(certsDir string, candidateClientIDs []string, hosts
 // that covers every host in hosts. It rejects 0-byte placeholders and never matches
 // certificates stored under another client's directory.
 func IsAngieACMECertReady(certsDir, zoneID string, hosts []string, now time.Time, rootCAs *x509.CertPool) bool {
-	if strings.TrimSpace(certsDir) == "" || strings.TrimSpace(zoneID) == "" || len(hosts) == 0 {
-		return false
+	if _, _, ok := FindReadyAngieACMEStoreWithLeaf(certsDir, []string{zoneID}, hosts, now, rootCAs); ok {
+		return true
 	}
-	if now.IsZero() {
-		now = time.Now().UTC()
-	}
-
-	dir := filepath.Join(certsDir, strings.ToLower(strings.TrimSpace(zoneID)))
-	certPEM, err := os.ReadFile(filepath.Join(dir, "certificate.pem"))
-	if err != nil || len(certPEM) == 0 {
-		return false
-	}
-	keyPEM, err := os.ReadFile(filepath.Join(dir, "private.key"))
-	if err != nil || len(keyPEM) == 0 {
-		return false
-	}
-	leaf, err := parseAndVerifyKeyPair(certPEM, keyPEM, now)
-	if err != nil {
-		return false
-	}
-	for _, host := range hosts {
-		normHost, verr := NormalizeAndValidateHost(host, "")
-		if verr != nil {
-			return false
-		}
-		if leaf.VerifyHostname(normHost) != nil {
-			return false
-		}
-	}
-	if rootCAs != nil {
-		if !verifyCertChainForHost(certPEM, leaf, hosts[0], now, rootCAs) {
-			return false
-		}
-	}
-	return true
+	return false
 }
 
 func verifyCertChainForHost(certPEM []byte, leaf *x509.Certificate, host string, now time.Time, rootCAs *x509.CertPool) bool {
@@ -490,14 +686,7 @@ func ComputeCertFilesHash(paths []string) string {
 }
 
 func parseAndVerifyKeyPair(certPEM, keyPEM []byte, now time.Time) (*x509.Certificate, error) {
-	if _, err := tls.X509KeyPair(certPEM, keyPEM); err != nil {
-		return nil, err
-	}
-	block, _ := pem.Decode(certPEM)
-	if block == nil || block.Type != "CERTIFICATE" {
-		return nil, errors.New("missing CERTIFICATE PEM block")
-	}
-	leaf, err := x509.ParseCertificate(block.Bytes)
+	leaf, err := parseKeyPairIgnoreExpiry(certPEM, keyPEM)
 	if err != nil {
 		return nil, err
 	}

@@ -513,13 +513,14 @@ func (e *AngieEngine) RenderPanel(in RenderPanelInput) (string, error) {
 	accountKeyPath := filepath.ToSlash(filepath.Join(certsDir, "nd_account.key"))
 	pemPath := filepath.ToSlash(filepath.Join(originsLink, in.PanelID+".pem"))
 	caMissing := in.CAStatus != CAStatusOK
+	certInv := NewCertInventory(e.paths.ManualCertsDir, e.manualCertRoots)
 
 	for i, r := range routes {
 		if i > 0 {
 			b.WriteByte('\n')
 		}
 		baseID := angieRouteIdent(in.PanelID, r.ID)
-		groups := partitionAngieRouteTLSGroupsForHandover(e.paths.ManualCertsDir, e.paths.CertsDir, baseID, r.Hosts, now, e.manualRenewWindow, e.manualCertRoots)
+		groups := partitionAngieRouteTLSGroupsWithInventory(certInv, e.paths.CertsDir, baseID, nil, r.Hosts, now, e.manualRenewWindow, e.manualCertRoots)
 
 		for gIdx, grp := range groups {
 			if gIdx > 0 {
@@ -592,9 +593,12 @@ func partitionAngieRouteTLSGroupsForHandover(manualCertsDir, acmeCertsDir, acmeC
 }
 
 func partitionAngieRouteTLSGroupsWithLegacy(manualCertsDir, acmeCertsDir, acmeClientID string, legacyClientIDs []string, hosts []string, now time.Time, renewWindow time.Duration, rootCAs *x509.CertPool) []angieTLSGroup {
+	inv := NewCertInventory(manualCertsDir, rootCAs)
+	return partitionAngieRouteTLSGroupsWithInventory(inv, acmeCertsDir, acmeClientID, legacyClientIDs, hosts, now, renewWindow, rootCAs)
+}
+
+func partitionAngieRouteTLSGroupsWithInventory(inv *CertInventory, acmeCertsDir, acmeClientID string, legacyClientIDs []string, hosts []string, now time.Time, renewWindow time.Duration, rootCAs *x509.CertPool) []angieTLSGroup {
 	var freshManual []angieTLSGroup
-	var renewingManual []angieTLSGroup
-	var acmeOnlyHosts []string
 	var acmeTargetHosts []string
 
 	appendSANGroup := func(groups []angieTLSGroup, host, certPath, keyPath string, leaf *x509.Certificate) []angieTLSGroup {
@@ -625,62 +629,109 @@ func partitionAngieRouteTLSGroupsWithLegacy(manualCertsDir, acmeCertsDir, acmeCl
 		if matchedFresh {
 			continue
 		}
-		if certPath, keyPath, leaf, ok := LoadUsableManualCert(manualCertsDir, host, now, renewWindow); ok {
+		if certPath, keyPath, leaf, ok := inv.UsableManualCert(host, now, renewWindow); ok {
 			freshManual = appendSANGroup(freshManual, host, certPath, keyPath, leaf)
 			continue
 		}
-
-		// Within renewal window (or missing/expired). Every such host participates in the route's ACME client.
 		acmeTargetHosts = append(acmeTargetHosts, host)
+	}
 
-		// Never drop a key-matched static cert (even untrusted, leaf-only, CF Origin CA, or expired)
-		// before a replacement ACME certificate covering all target hosts is ready on disk (C1/C2/C3).
-		matchedRenew := false
-		for i := range renewingManual {
-			if renewingManual[i].leaf != nil && renewingManual[i].leaf.VerifyHostname(host) == nil {
-				renewingManual[i].hosts = append(renewingManual[i].hosts, host)
-				matchedRenew = true
-				break
-			}
-		}
-		if matchedRenew {
-			continue
-		}
-		if certPath, keyPath, leaf, _, ok := LoadBestManualCert(manualCertsDir, host, now, rootCAs); ok {
-			renewingManual = appendSANGroup(renewingManual, host, certPath, keyPath, leaf)
-			continue
-		}
-		acmeOnlyHosts = append(acmeOnlyHosts, host)
+	if len(acmeTargetHosts) == 0 {
+		return freshManual
 	}
 
 	candidates := make([]string, 0, 1+len(legacyClientIDs))
 	candidates = append(candidates, acmeClientID)
 	candidates = append(candidates, legacyClientIDs...)
 
-	out := make([]angieTLSGroup, 0, len(freshManual)+len(renewingManual)+1)
-	if len(acmeTargetHosts) > 0 {
-		if readyID, ok := FindReadyAngieACMEStore(acmeCertsDir, candidates, acmeTargetHosts, now, rootCAs); ok {
-			out = append(out, angieTLSGroup{
-				hosts:          acmeTargetHosts,
-				acmeClientID:   readyID,
-				emitACMEClient: true,
-			})
-			out = append(out, freshManual...)
-			return out
+	// Inspect Angie ACME stores once before scanning manual fallback certs (M1).
+	bestStoreID, bestACMELeaf, coveredByACME, haveACMEStore := FindBestCoveringAngieACMEStore(acmeCertsDir, candidates, acmeTargetHosts, now, rootCAs)
+	allCoveredByACME := haveACMEStore && len(coveredByACME) == len(acmeTargetHosts)
+
+	effectiveClientID := acmeClientID
+	if haveACMEStore {
+		effectiveClientID = bestStoreID
+	}
+
+	type manualChoice struct {
+		certPath string
+		keyPath  string
+		leaf     *x509.Certificate
+		trusted  bool
+		valid    bool
+		ok       bool
+	}
+	choices := make(map[string]manualChoice, len(acmeTargetHosts))
+	allManualOutlivesACME := allCoveredByACME
+	for _, host := range acmeTargetHosts {
+		cp, kp, leaf, tr, ok := inv.BestManualCert(host, now)
+		valid := ok && !now.Before(leaf.NotBefore) && now.Before(leaf.NotAfter)
+		choices[host] = manualChoice{
+			certPath: cp,
+			keyPath:  kp,
+			leaf:     leaf,
+			trusted:  tr,
+			valid:    valid,
+			ok:       ok,
+		}
+		if allCoveredByACME && (!valid || !tr || !leaf.NotAfter.After(bestACMELeaf.NotAfter)) {
+			allManualOutlivesACME = false
 		}
 	}
 
-	emittedClient := false
-	if len(acmeOnlyHosts) > 0 {
+	out := make([]angieTLSGroup, 0, len(freshManual)+len(acmeTargetHosts)+1)
+	if allCoveredByACME && !allManualOutlivesACME {
 		out = append(out, angieTLSGroup{
-			hosts:          acmeOnlyHosts,
-			acmeClientID:   acmeClientID,
+			hosts:          acmeTargetHosts,
+			acmeClientID:   bestStoreID,
+			emitACMEClient: true,
+		})
+		out = append(out, freshManual...)
+		return out
+	}
+
+	var acmeReuseHosts []string
+	var acmeOnlyHosts []string
+	var renewingManual []angieTLSGroup
+	for _, host := range acmeTargetHosts {
+		mc := choices[host]
+		if haveACMEStore && coveredByACME[host] {
+			// H-C / M3: prefer the valid covering ACME cert over a missing, expired,
+			// or untrusted static file. When a host still has a valid+trusted static
+			// cert, keep serving it until the ACME cert covers every target SAN.
+			if mc.valid && mc.trusted {
+				renewingManual = appendSANGroup(renewingManual, host, mc.certPath, mc.keyPath, mc.leaf)
+				continue
+			}
+			acmeReuseHosts = append(acmeReuseHosts, host)
+			continue
+		}
+		if mc.ok {
+			renewingManual = appendSANGroup(renewingManual, host, mc.certPath, mc.keyPath, mc.leaf)
+			continue
+		}
+		acmeOnlyHosts = append(acmeOnlyHosts, host)
+	}
+
+	emittedClient := false
+	if len(acmeReuseHosts) > 0 {
+		out = append(out, angieTLSGroup{
+			hosts:          acmeReuseHosts,
+			acmeClientID:   effectiveClientID,
 			emitACMEClient: true,
 		})
 		emittedClient = true
 	}
+	if len(acmeOnlyHosts) > 0 {
+		out = append(out, angieTLSGroup{
+			hosts:          acmeOnlyHosts,
+			acmeClientID:   effectiveClientID,
+			emitACMEClient: !emittedClient,
+		})
+		emittedClient = true
+	}
 	for _, g := range renewingManual {
-		g.acmeClientID = acmeClientID
+		g.acmeClientID = effectiveClientID
 		if !emittedClient {
 			g.emitACMEClient = true
 			emittedClient = true

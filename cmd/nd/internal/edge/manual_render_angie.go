@@ -5,6 +5,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"time"
 )
@@ -52,7 +53,8 @@ func (e *AngieEngine) RenderManual(entries []ManualDomainEntry, opts ManualRende
 	if renewWindow <= 0 {
 		renewWindow = DefaultManualCertRenewWindow
 	}
-	systemCA := detectSystemCABundle()
+	systemCA, systemCAFound := detectSystemCABundle()
+	certInv := NewCertInventory(manualCertsDir, e.manualCertRoots)
 
 	anyTrusted := false
 	activeHostCount := 0
@@ -65,6 +67,9 @@ func (e *AngieEngine) RenderManual(entries []ManualDomainEntry, opts ManualRende
 		}
 		if len(serveHosts) == 0 && !hasRedir {
 			continue
+		}
+		if len(serveHosts) > 0 && eEntry.Upstreams[0].Scheme == "https" && !eEntry.Origin.NoVerify && !systemCAFound && runtime.GOOS == "linux" {
+			return ManualRenderResult{}, fmt.Errorf("domain %s: system CA bundle not found (install ca-certificates)", eEntry.Domain)
 		}
 
 		trustCF := manualEntryTrustsCF(eEntry, opts)
@@ -89,7 +94,7 @@ func (e *AngieEngine) RenderManual(entries []ManualDomainEntry, opts ManualRende
 				redirCert = filepath.ToSlash(eEntry.CertFile)
 				redirKey = filepath.ToSlash(eEntry.KeyFile)
 			} else if eEntry.TLS == ManualTLSAuto {
-				rg := partitionAngieRouteTLSGroupsForHandover(manualCertsDir, certsDir, redirZone, []string{redirFrom}, now, renewWindow, e.manualCertRoots)
+				rg := partitionAngieRouteTLSGroupsWithInventory(certInv, certsDir, redirZone, nil, []string{redirFrom}, now, renewWindow, e.manualCertRoots)
 				if len(rg) > 0 {
 					redirCert = rg[0].manualCert
 					redirKey = rg[0].manualKey
@@ -117,8 +122,8 @@ func (e *AngieEngine) RenderManual(entries []ManualDomainEntry, opts ManualRende
 			writeAngieManualTLSGroup(&b, eEntry, zoneBase, serveHosts, upName, trustCF, systemCA, acmeEmail, accountKeyPath, filepath.ToSlash(eEntry.CertFile), filepath.ToSlash(eEntry.KeyFile), "", false)
 		default: // ManualTLSAuto
 			// Check legacy "<zoneBase>_0" ACME store so pre-v2.9.13 multi-group manual domains
-			// keep their valid issued certificate on upgrade (H7).
-			groups := partitionAngieRouteTLSGroupsWithLegacy(manualCertsDir, certsDir, zoneBase, []string{zoneBase + "_0"}, serveHosts, now, renewWindow, e.manualCertRoots)
+			// keep their valid issued certificate on upgrade (H7 / M3).
+			groups := partitionAngieRouteTLSGroupsWithInventory(certInv, certsDir, zoneBase, []string{zoneBase + "_0"}, serveHosts, now, renewWindow, e.manualCertRoots)
 			for idx, grp := range groups {
 				gid := zoneBase
 				if idx > 0 {
@@ -137,17 +142,27 @@ func (e *AngieEngine) RenderManual(entries []ManualDomainEntry, opts ManualRende
 	}, nil
 }
 
-func detectSystemCABundle() string {
-	candidates := []string{
-		"/etc/ssl/certs/ca-certificates.crt",
-		"/etc/pki/tls/certs/ca-bundle.crt",
-	}
+var defaultSystemCABundles = []string{
+	"/etc/ssl/certs/ca-certificates.crt",
+	"/etc/pki/tls/certs/ca-bundle.crt",
+	"/etc/ssl/cert.pem",
+	"/etc/ssl/ca-bundle.pem",
+}
+
+func detectSystemCABundle() (string, bool) {
+	return detectSystemCABundleFrom(defaultSystemCABundles)
+}
+
+func detectSystemCABundleFrom(candidates []string) (string, bool) {
 	for _, p := range candidates {
 		if _, err := os.Stat(p); err == nil {
-			return p
+			return p, true
 		}
 	}
-	return candidates[0]
+	if len(candidates) > 0 {
+		return candidates[0], false
+	}
+	return "", false
 }
 
 func writeAngieManualUpstream(b *strings.Builder, name string, e ManualDomainEntry) {

@@ -107,12 +107,18 @@ jobs:
           username: ${{ secrets.DOCKER_USERNAME }}
           password: ${{ secrets.DOCKER_TOKEN }}
 
+      - name: Compute short SHA
+        id: meta
+        run: echo "short_sha=${GITHUB_SHA::7}" >> "$GITHUB_OUTPUT"
+
       - name: Build and push
         uses: docker/build-push-action@v6
         with:
           context: .
           platforms: linux/amd64,linux/arm64
           push: true
+          build-args: |
+            VERSION=main-${{ steps.meta.outputs.short_sha }}
           tags: ${{ env.IMAGE_NAME }}:latest
           labels: |
             org.opencontainers.image.title=NextDeploy

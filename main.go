@@ -31,11 +31,20 @@ import (
 //go:embed all:web/dist
 var webRoot embed.FS
 
+// version is injected at build time via -ldflags "-X main.version=vX.Y.Z".
+var version = "dev"
+
 func main() {
+	if len(os.Args) >= 2 && os.Args[1] == "version" {
+		fmt.Println(version)
+		return
+	}
 	if len(os.Args) >= 2 && os.Args[1] == "migrate" {
 		runMigrateCLI(os.Args[2:])
 		return
 	}
+	handlers.SetPanelVersion(version)
+	log.Printf("NextDeploy panel starting (version=%s)", version)
 
 	dataDir := os.Getenv("DATA_DIR")
 	if dataDir == "" {
@@ -409,6 +418,9 @@ func main() {
 	// CLI System & Health API
 	app.Get("/api/v1/system/top", p.APIAuthMiddleware, p.APISystemTop)
 	app.Get("/api/v1/system/stats", p.APIAuthMiddleware, p.APISystemTop)
+	app.Get("/api/v1/system/version", p.APIAuthMiddleware, p.APISystemVersion)
+	app.Post("/api/v1/system/update", p.APIAuthMiddleware, p.RequireAdminMiddleware, p.APISystemUpdate)
+	app.Get("/api/v1/system/update/status", p.APIAuthMiddleware, p.RequireAdminMiddleware, p.APISystemUpdateStatus)
 	app.Post("/api/v1/system/cleanup", p.APIAuthMiddleware, p.APISystemCleanup)
 	app.Post("/api/v1/system/exec", p.APIAuthMiddleware, p.RequireAdminMiddleware, p.APISystemExec)
 	app.Get("/api/v1/admin/users", p.APIAuthMiddleware, p.RequireAdminMiddleware, p.APIAdminUsersList)

@@ -76,30 +76,52 @@ func (a *Applier) applyForEngine(ctx context.Context, in ApplyInput, meta *Apply
 		return res, err
 	}
 
-	// Exclude previously-isolated panels whose content is unchanged so idle ticks
-	// do not reload Angie every 10m and burn Let's Encrypt rate limits (H1).
+	// Exclude previously-isolated panels whose content (including referenced manual
+	// cert files) is unchanged so idle ticks do not reload Angie every 10m and
+	// burn Let's Encrypt rate limits (H1 / H-A).
 	comparePanels := filterOutUnchangedIsolatedPanels(mergedPanels, meta.IsolatedPanelHashes)
 	drifted, identical := a.compareEngineGeneration(ep, desiredFiles, comparePanels)
 	res.DriftedFiles = drifted
-	if identical && (meta.ManualCertsHash == "" || meta.ManualCertsHash == curCertsHash) && !in.Force {
-		if meta.ManualCertsHash == "" && curCertsHash != "" {
-			meta.ManualCertsHash = curCertsHash
+	recheckIsolated := false
+	if identical && meta.ManualCertsHash == curCertsHash && !in.Force {
+		// H-A: periodically run validate-only (no reload) with isolated panels
+		// included so fixed external issues self-heal automatically.
+		if len(meta.IsolatedPanelHashes) > 0 && (meta.NextRetryAt == nil || !now.Before(*meta.NextRetryAt)) {
+			if a.validateEngineOnly(ctx, in) == nil {
+				recheckIsolated = true
+			} else {
+				next := now.UTC().Add(15 * time.Minute)
+				meta.NextRetryAt = &next
+			}
 		}
-		res.NoOp = true
-		return res, nil
+		if !recheckIsolated {
+			// H-B: keep surfacing isolated panel reasons on NoOp ticks so status
+			// never flips to "ok" while a panel is excluded.
+			if len(meta.IsolatedPanelReasons) > 0 {
+				res.IsolatedPanels = cloneStringMap(meta.IsolatedPanelReasons)
+			}
+			res.NoOp = true
+			return res, nil
+		}
 	}
-	if identical && meta.ManualCertsHash != curCertsHash {
+	if identical && !recheckIsolated && meta.ManualCertsHash != curCertsHash {
 		res.DriftedFiles = append(res.DriftedFiles, "manual-tls-certs")
 	}
 
 	activePanels := comparePanels
-	if in.Force {
+	if in.Force || recheckIsolated {
 		activePanels = mergedPanels
 	}
 	isolatedHashes := make(map[string]string)
-	for _, p := range mergedPanels {
-		if prevHash, ok := meta.IsolatedPanelHashes[p.PanelID]; ok && !in.Force && panelArtifactHash(p) == prevHash {
-			isolatedHashes[p.PanelID] = prevHash
+	isolatedReasons := make(map[string]string)
+	if !in.Force && !recheckIsolated {
+		for _, p := range mergedPanels {
+			if prevHash, ok := meta.IsolatedPanelHashes[p.PanelID]; ok && panelIsolationHash(p) == prevHash {
+				isolatedHashes[p.PanelID] = prevHash
+				if reason := meta.IsolatedPanelReasons[p.PanelID]; reason != "" {
+					isolatedReasons[p.PanelID] = reason
+				}
+			}
 		}
 	}
 
@@ -137,14 +159,19 @@ func (a *Applier) applyForEngine(ctx context.Context, in ApplyInput, meta *Apply
 		_ = os.RemoveAll(panelDir)
 		_ = os.RemoveAll(originDir)
 
-		offenderIdx := findOffenderIndexFromError(activePanels, valErr.Error(), ep.PanelExt)
-		if len(activePanels) > 1 && offenderIdx >= 0 {
+		// H-A / M2: only isolate and persist a panel hash when validator output
+		// specifically names that panel file or a manual cert path owned solely by it.
+		// Transient/global errors (naming no panel) fail with capped backoff instead
+		// of hiding healthy panels indefinitely.
+		offenderIdx, namedByError := findOffenderIndexFromError(activePanels, valErr.Error(), ep.PanelExt)
+		if len(activePanels) > 1 && offenderIdx >= 0 && namedByError {
 			offender := activePanels[offenderIdx]
 			if res.IsolatedPanels == nil {
 				res.IsolatedPanels = make(map[string]string)
 			}
 			res.IsolatedPanels[offender.PanelID] = valErr.Error()
-			isolatedHashes[offender.PanelID] = panelArtifactHash(offender)
+			isolatedHashes[offender.PanelID] = panelIsolationHash(offender)
+			isolatedReasons[offender.PanelID] = valErr.Error()
 			activePanels = append(activePanels[:offenderIdx], activePanels[offenderIdx+1:]...)
 			continue
 		}
@@ -225,8 +252,16 @@ func (a *Applier) applyForEngine(ctx context.Context, in ApplyInput, meta *Apply
 	meta.ManualCertsHash = curCertsHash
 	if len(isolatedHashes) > 0 {
 		meta.IsolatedPanelHashes = isolatedHashes
+		meta.IsolatedPanelReasons = isolatedReasons
+		if len(res.IsolatedPanels) == 0 {
+			res.IsolatedPanels = cloneStringMap(isolatedReasons)
+		}
+		nextRecheck := now.UTC().Add(15 * time.Minute)
+		meta.NextRetryAt = &nextRecheck
 	} else {
 		meta.IsolatedPanelHashes = nil
+		meta.IsolatedPanelReasons = nil
+		meta.NextRetryAt = nil
 	}
 
 	pruneEngineGenerations(ep, nextGen)

@@ -231,7 +231,14 @@ func (p *Panel) renewInternalCertsLoop() {
 		}
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
 		st, err := pstate.LoadAndBuild(ctx, p.DB, p.proxyLoadOptions())
-		if err == nil && p.ensureInternalCerts(st) > 0 {
+		renewed := 0
+		if err == nil {
+			renewed = p.ensureInternalCerts(st)
+		}
+		p.proxyRT.mu.Lock()
+		pending := p.proxyRT.pendingLeafReload
+		p.proxyRT.mu.Unlock()
+		if renewed > 0 || pending {
 			if _, serr := p.ProxySyncNow(ctx, proxy.Reason{Kind: "internal_cert_renewal"}, true); serr != nil {
 				log.Printf("proxy: reload after internal cert renewal: %v", serr)
 			}
@@ -306,26 +313,39 @@ func (p *Panel) ProxySyncNow(ctx context.Context, reason proxy.Reason, force boo
 		return proxy.ApplyResult{Driver: p.ProxyEngine(), Message: "label-driven engine"}, nil
 	}
 	if force {
-		p.proxyRT.mu.Lock()
-		p.proxyRT.pendingLeafReload = false
-		p.proxyRT.mu.Unlock()
-		return s.ForceSyncNow(ctx, reason)
+		res, err := s.ForceSyncNow(ctx, reason)
+		if err == nil {
+			p.proxyRT.mu.Lock()
+			p.proxyRT.pendingLeafReload = false
+			p.proxyRT.mu.Unlock()
+		}
+		return res, err
 	}
 	p.proxyRT.mu.Lock()
 	leafRenewed := p.proxyRT.pendingLeafReload
-	p.proxyRT.pendingLeafReload = false
 	p.proxyRT.mu.Unlock()
 	if leafRenewed {
-		return s.ForceSyncNow(ctx, reason)
+		res, err := s.ForceSyncNow(ctx, reason)
+		if err == nil {
+			p.proxyRT.mu.Lock()
+			p.proxyRT.pendingLeafReload = false
+			p.proxyRT.mu.Unlock()
+		}
+		return res, err
 	}
 	res, err := s.SyncNow(ctx, reason)
 	if err == nil && !res.Reloaded {
 		p.proxyRT.mu.Lock()
 		renewedDuringSync := p.proxyRT.pendingLeafReload
-		p.proxyRT.pendingLeafReload = false
 		p.proxyRT.mu.Unlock()
 		if renewedDuringSync {
-			return s.ForceSyncNow(ctx, proxy.Reason{Kind: "internal_cert_renewal"})
+			fres, ferr := s.ForceSyncNow(ctx, proxy.Reason{Kind: "internal_cert_renewal"})
+			if ferr == nil {
+				p.proxyRT.mu.Lock()
+				p.proxyRT.pendingLeafReload = false
+				p.proxyRT.mu.Unlock()
+			}
+			return fres, ferr
 		}
 	} else if err == nil && res.Reloaded {
 		p.proxyRT.mu.Lock()

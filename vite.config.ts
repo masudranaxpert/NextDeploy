@@ -9,7 +9,7 @@ const pkg = JSON.parse(fs.readFileSync(path.resolve(import.meta.dirname, 'packag
 export default defineConfig(() => {
   return {
     define: {
-      __APP_VERSION__: JSON.stringify(pkg.version || '2.9.14'),
+      __APP_VERSION__: JSON.stringify(pkg.version || '2.9.15'),
     },
     plugins: [
       react(),

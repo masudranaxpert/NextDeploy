@@ -662,7 +662,7 @@ func (r *Reconciler) reconcileInternal(
 		}
 		if errMsg, isolated := applyRes.IsolatedPanels[p.PanelID]; isolated {
 			pp.st.SyncState = SyncStateError
-			pp.st.LastError = "caddy validate failed for panel: " + errMsg
+			pp.st.LastError = "proxy validate failed for panel: " + errMsg
 		} else if applyErr == nil && pp.st.LastGood != nil && !pp.preserveDisk {
 			pp.st.LastAppliedETag = pp.st.LastGoodETag
 		}

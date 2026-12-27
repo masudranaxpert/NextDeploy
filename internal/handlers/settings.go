@@ -1258,6 +1258,7 @@ func (p *Panel) runScheduledCleanupForce() {
 }
 
 func (p *Panel) StartBackgroundJobs() {
+	p.reconcilePanelUpdateResult()
 	go p.prePullAlpineImage()
 	go p.cleanupLoop()
 	go p.sessionPruneLoop()

@@ -215,6 +215,8 @@ func run() int {
 		err = cmd.RunServerExec(cl, rest)
 	case "server-shell":
 		err = cmd.RunServerShell(cl, rest)
+	case "panel":
+		err = cmd.RunPanel(cl, rest)
 	case "php":
 		err = cmd.RunPHP(cl, rest)
 	case "db":

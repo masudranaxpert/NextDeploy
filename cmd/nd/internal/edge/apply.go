@@ -12,6 +12,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"sort"
 	"strconv"
 	"strings"
@@ -519,18 +520,29 @@ func (a *Applier) Apply(ctx context.Context, in ApplyInput, meta *ApplyMeta, now
 		return res, valErr
 	}
 
+	// Snapshot live files so write/swap/reload failures restore global.opts,
+	// common.caddy, and Caddyfile cleanly.
+	prevFiles := snapshotExistingFiles(map[string]string{
+		a.paths.GlobalOpts:  "",
+		a.paths.CommonCaddy: "",
+		a.paths.Caddyfile:   "",
+	})
+
 	// Ensure global.opts, common.caddy, and Caddyfile are in place before swap.
 	if err := WriteFileAtomic(a.paths.GlobalOpts, in.GlobalOpts, 0o644); err != nil {
+		restoreFilesSnapshot(prevFiles)
 		a.recordFailure(meta, desiredHash, err, now)
 		return res, err
 	}
 	a.applyGroup(a.paths.GlobalOpts, in.CaddyGroup, false)
 	if err := WriteFileAtomic(a.paths.CommonCaddy, in.CommonCaddy, 0o644); err != nil {
+		restoreFilesSnapshot(prevFiles)
 		a.recordFailure(meta, desiredHash, err, now)
 		return res, err
 	}
 	a.applyGroup(a.paths.CommonCaddy, in.CaddyGroup, false)
 	if err := a.ensureManagedCaddyfile(in.AdminAddr, in.ACMEEmail); err != nil {
+		restoreFilesSnapshot(prevFiles)
 		a.recordFailure(meta, desiredHash, err, now)
 		return res, err
 	}
@@ -540,6 +552,7 @@ func (a *Applier) Apply(ctx context.Context, in ApplyInput, meta *ApplyMeta, now
 	prevOriginsTarget, _ := ReadDirLink(a.paths.OriginsLink)
 
 	if err := SwapDirLinkAtomic(a.paths.OriginsLink, originDir); err != nil {
+		restoreFilesSnapshot(prevFiles)
 		_ = os.RemoveAll(panelDir)
 		_ = os.RemoveAll(originDir)
 		a.recordFailure(meta, desiredHash, err, now)
@@ -552,6 +565,7 @@ func (a *Applier) Apply(ctx context.Context, in ApplyInput, meta *ApplyMeta, now
 		} else {
 			_ = RemoveDirLink(a.paths.OriginsLink)
 		}
+		restoreFilesSnapshot(prevFiles)
 		_ = os.RemoveAll(panelDir)
 		_ = os.RemoveAll(originDir)
 		a.recordFailure(meta, desiredHash, err, now)
@@ -561,8 +575,9 @@ func (a *Applier) Apply(ctx context.Context, in ApplyInput, meta *ApplyMeta, now
 
 	dur, reloadErr := a.caddy.Reload(ctx, a.paths.Caddyfile, in.AdminAddr)
 	if reloadErr != nil {
-		// Rollback symlinks (or remove if first apply so no dangling symlinks remain)
-		// and reload previous generation when one existed (E-CADDY-3).
+		// Rollback config files and symlinks (or remove if first apply so no dangling
+		// symlinks remain) and reload previous generation when one existed (E-CADDY-3).
+		restoreFilesSnapshot(prevFiles)
 		if prevOriginsTarget != "" {
 			_ = SwapDirLinkAtomic(a.paths.OriginsLink, prevOriginsTarget)
 		} else {
@@ -947,13 +962,39 @@ func panelArtifactHash(p PanelRenderArtifact) string {
 	return hex.EncodeToString(h.Sum(nil))
 }
 
+// panelIsolationHash folds the contents of any manual certificate/key files
+// referenced by p into its hash so replacing a corrupt cert file in place
+// immediately re-admits the isolated panel (H-A).
+func panelIsolationHash(p PanelRenderArtifact) string {
+	h := sha256.New()
+	h.Write(p.CaddyBytes)
+	h.Write([]byte{0})
+	h.Write(p.PEMBytes)
+	if certHash := ComputeCertFilesHash(extractManualCertPaths([]PanelRenderArtifact{p})); certHash != "" {
+		h.Write([]byte{0})
+		h.Write([]byte(certHash))
+	}
+	return hex.EncodeToString(h.Sum(nil))
+}
+
+func cloneStringMap(in map[string]string) map[string]string {
+	if len(in) == 0 {
+		return nil
+	}
+	out := make(map[string]string, len(in))
+	for k, v := range in {
+		out[k] = v
+	}
+	return out
+}
+
 func filterOutUnchangedIsolatedPanels(panels []PanelRenderArtifact, isolatedHashes map[string]string) []PanelRenderArtifact {
 	if len(isolatedHashes) == 0 {
 		return panels
 	}
 	out := make([]PanelRenderArtifact, 0, len(panels))
 	for _, p := range panels {
-		if prevHash, ok := isolatedHashes[p.PanelID]; ok && panelArtifactHash(p) == prevHash {
+		if prevHash, ok := isolatedHashes[p.PanelID]; ok && (panelIsolationHash(p) == prevHash || panelArtifactHash(p) == prevHash) {
 			continue
 		}
 		out = append(out, p)
@@ -961,25 +1002,68 @@ func filterOutUnchangedIsolatedPanels(panels []PanelRenderArtifact, isolatedHash
 	return out
 }
 
-// findOffenderIndexFromError prefers identifying the broken panel directly from
-// the validator error output (e.g. "<panelID>.conf:42") before falling back to
-// findOffenderIndex (H2).
-func findOffenderIndexFromError(panels []PanelRenderArtifact, errMsg, ext string) int {
-	if strings.TrimSpace(errMsg) != "" {
-		if ext == "" {
-			ext = ".conf"
+// findOffenderIndexFromError identifies the broken panel directly from validator
+// error output via (1) path-boundary-anchored "<id><ext>" matching (longest ID
+// first so "a.conf" never matches "ba.conf" or "web-panel.conf"), or (2) a
+// manual cert/key file path uniquely referenced by one panel (M2). It returns
+// namedByError=false when no panel is unambiguously identified so callers never
+// persist a blind guess (H-A).
+func findOffenderIndexFromError(panels []PanelRenderArtifact, errMsg, ext string) (idx int, namedByError bool) {
+	if strings.TrimSpace(errMsg) == "" {
+		return -1, false
+	}
+	if ext == "" {
+		ext = ".conf"
+	}
+
+	// Sort candidate panel indices longest ID first for exact boundary matching.
+	order := make([]int, 0, len(panels))
+	for i, p := range panels {
+		if p.PanelID == ManualPanelID {
+			continue
 		}
-		for i, p := range panels {
-			if p.PanelID == ManualPanelID {
-				continue
-			}
-			needle := p.PanelID + ext
-			if strings.Contains(errMsg, needle) {
-				return i
-			}
+		order = append(order, i)
+	}
+	sort.Slice(order, func(i, j int) bool {
+		return len(panels[order[i]].PanelID) > len(panels[order[j]].PanelID)
+	})
+	for _, i := range order {
+		pat := `(?:^|[/\\"\s])` + regexp.QuoteMeta(panels[i].PanelID+ext) + `(?:$|[^a-zA-Z0-9_-])`
+		if re, err := regexp.Compile(pat); err == nil && re.MatchString(errMsg) {
+			return i, true
 		}
 	}
-	return findOffenderIndex(panels)
+
+	// M2: map referenced cert/key paths (e.g. cannot load certificate "/x/a.crt")
+	// back to the single non-manual panel that owns that path.
+	ownerCounts := make(map[string][]int)
+	for i, p := range panels {
+		seen := make(map[string]struct{})
+		for _, cp := range extractManualCertPaths([]PanelRenderArtifact{p}) {
+			norm := filepath.ToSlash(strings.TrimSpace(cp))
+			if norm == "" {
+				continue
+			}
+			if _, dup := seen[norm]; dup {
+				continue
+			}
+			seen[norm] = struct{}{}
+			ownerCounts[norm] = append(ownerCounts[norm], i)
+		}
+	}
+	normErr := filepath.ToSlash(errMsg)
+	for cp, owners := range ownerCounts {
+		if len(owners) != 1 {
+			continue
+		}
+		if panels[owners[0]].PanelID == ManualPanelID {
+			continue
+		}
+		if strings.Contains(normErr, cp) {
+			return owners[0], true
+		}
+	}
+	return -1, false
 }
 
 func findOffenderIndex(panels []PanelRenderArtifact) int {

@@ -150,6 +150,8 @@ func NewDaemon(opts DaemonOptions) (*Daemon, *FileLock, error) {
 		probe.ManualCertsDir = ep.ManualCertsDir
 		if eng.Name() == EngineAngie {
 			probe.AngieErrorLogPath = DefaultAngieErrorLog
+		} else if eng.Name() == EngineFerron {
+			probe.RenewWarnWindow = DefaultFerronRenewWindow
 		}
 	}
 	reconciler := NewReconcilerWithEngine(opts.Paths, eng, dnsGate, applier, probe, opts.Systemd, cfIPs)
@@ -219,6 +221,8 @@ func (d *Daemon) ReloadConfig() error {
 				d.probe.ManualCertsDir = newEng.Paths().ManualCertsDir
 				if newEng.Name() == EngineAngie {
 					d.probe.AngieErrorLogPath = DefaultAngieErrorLog
+				} else if newEng.Name() == EngineFerron {
+					d.probe.RenewWarnWindow = DefaultFerronRenewWindow
 				}
 			}
 			d.reconciler = NewReconcilerWithEngine(d.opts.Paths, newEng, d.dnsGate, d.applier, d.probe, d.opts.Systemd, d.cfIPs)
@@ -376,11 +380,22 @@ func (d *Daemon) runPanelPoller(ctx context.Context, panel PanelConfig) {
 
 			out := PollPanelOnce(ctx, client, &pollCopy, shieldHost, false, time.Now().UTC())
 			d.mu.Lock()
+			releasedCurrent := false
 			if d.panelStates[panel.PanelID] == st {
 				st.LastSyncAttemptAt = pollCopy.LastSyncAttemptAt
 				st.LastSyncOKAt = pollCopy.LastSyncOKAt
-				st.SyncState = pollCopy.SyncState
-				st.LastError = pollCopy.LastError
+				if !out.SnapshotUpdated && !out.PanelReleased && out.Err == nil && pollCopy.SyncState == SyncStateOK && d.meta != nil {
+					if reason, iso := d.meta.IsolatedPanelReasons[panel.PanelID]; iso && reason != "" {
+						st.SyncState = SyncStateError
+						st.LastError = "proxy validate failed for panel: " + reason
+					} else {
+						st.SyncState = pollCopy.SyncState
+						st.LastError = pollCopy.LastError
+					}
+				} else {
+					st.SyncState = pollCopy.SyncState
+					st.LastError = pollCopy.LastError
+				}
 				st.Consecutive410Count = pollCopy.Consecutive410Count
 				st.First410At = pollCopy.First410At
 				st.PendingSnapshot = pollCopy.PendingSnapshot
@@ -389,9 +404,17 @@ func (d *Daemon) runPanelPoller(ctx context.Context, panel PanelConfig) {
 				st.PendingFirstSeen = pollCopy.PendingFirstSeen
 				st.LastGood = pollCopy.LastGood
 				st.LastGoodETag = pollCopy.LastGoodETag
-				_ = SavePanelState(d.opts.Paths.StateFile(panel.PanelID), st)
+				if err := SavePanelState(d.opts.Paths.StateFile(panel.PanelID), st); err != nil {
+					d.opts.Logger.Printf("warning: save panel state %s: %v", panel.PanelID, err)
+				}
 				if out.SnapshotUpdated {
 					d.rebuildClientsLocked()
+				}
+				if out.PanelReleased {
+					// M4: release under the same pointer check so a late 410 from a
+					// superseded poller cannot wipe a freshly re-enrolled panel.
+					d.releasePanelLocked(panel.PanelID)
+					releasedCurrent = true
 				}
 			}
 			syncState := st.SyncState
@@ -403,10 +426,7 @@ func (d *Daemon) runPanelPoller(ctx context.Context, panel PanelConfig) {
 			} else {
 				consecutiveErrs = 0
 			}
-			if out.SnapshotUpdated || out.PanelReleased {
-				if out.PanelReleased {
-					d.handlePanelReleased(panel.PanelID)
-				}
+			if out.SnapshotUpdated || releasedCurrent {
 				d.TriggerSync(false)
 			}
 
@@ -429,6 +449,10 @@ func (d *Daemon) runPanelPoller(ctx context.Context, panel PanelConfig) {
 func (d *Daemon) handlePanelReleased(panelID string) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
+	d.releasePanelLocked(panelID)
+}
+
+func (d *Daemon) releasePanelLocked(panelID string) {
 	d.claims.ReleasePanelClaims(panelID)
 	d.cfg.RemovePanel(panelID)
 	if cancel, ok := d.pollerCancels[panelID]; ok {
@@ -437,9 +461,15 @@ func (d *Daemon) handlePanelReleased(panelID string) {
 	}
 	delete(d.panelStates, panelID)
 	delete(d.clients, panelID)
-	_ = SaveConfig(d.opts.Paths.ConfigFile, d.cfg)
-	_ = SaveClaims(d.opts.Paths.ClaimsFile, d.claims)
-	_ = os.Remove(d.opts.Paths.StateFile(panelID))
+	if err := SaveConfig(d.opts.Paths.ConfigFile, d.cfg); err != nil {
+		d.opts.Logger.Printf("warning: save config after panel release %s: %v", panelID, err)
+	}
+	if err := SaveClaims(d.opts.Paths.ClaimsFile, d.claims); err != nil {
+		d.opts.Logger.Printf("warning: save claims after panel release %s: %v", panelID, err)
+	}
+	if err := os.Remove(d.opts.Paths.StateFile(panelID)); err != nil && !errors.Is(err, os.ErrNotExist) {
+		d.opts.Logger.Printf("warning: remove state file for released panel %s: %v", panelID, err)
+	}
 }
 
 func (d *Daemon) runReconcilerLoop(ctx context.Context) {
@@ -684,7 +714,15 @@ func (d *Daemon) probeHosts(ctx context.Context, includeActive bool) {
 		if cur == nil || cur != r.target.stPtr {
 			continue
 		}
-		if _, exists := cur.HostStates[r.target.host]; !exists {
+		prevHS, exists := cur.HostStates[r.target.host]
+		if !exists {
+			continue
+		}
+		// Avoid overwriting newer non-probe states (e.g. held_mass_delete, conflict,
+		// pending_dns) recorded while the TLS dial was running.
+		switch prevHS.State {
+		case StateActive, StateIssuing, StateCertError, StateDNSDrift:
+		default:
 			continue
 		}
 		cur.HostStates[r.target.host] = r.hs

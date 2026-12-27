@@ -23,7 +23,7 @@ import (
 )
 
 // Version can be overwritten at build time or by main.
-var Version = "2.9.14"
+var Version = "2.9.15"
 
 // resolveHostIP returns the IPv4 address of the server host.
 func resolveHostIP(serverURL string) string {
@@ -3250,6 +3250,7 @@ Host VPS & Global Inspection [admin]:
   nd volume prune                    Prune unused host Docker volumes
   nd server-exec <cmd...>            Run command on host VPS (admin + allow_server_exec)
   nd server-shell                    Open interactive admin host shell on VPS
+  nd panel version|status|update     Check version or update Docker Compose panel VPS
   nd audit [-n 25]                   View full panel-wide security and operation audit trail
   nd users [list] [--json]           List all panel users, roles, status & resource quotas
 
